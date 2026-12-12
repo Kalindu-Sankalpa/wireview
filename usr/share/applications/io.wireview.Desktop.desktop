@@ -3,6 +3,6 @@ Type=Application
 Name=Wireview
 Comment=View network usage and control application access
 Exec=/usr/bin/wireview
-Icon=network-wired
+Icon=io.wireview.Desktop
 Terminal=false
 Categories=Network;Monitor;

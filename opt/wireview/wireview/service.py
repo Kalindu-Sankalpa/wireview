@@ -273,6 +273,12 @@ class Server(socketserver.UnixStreamServer):
     timeout = .25
 
 
+def configure_control_socket(path, uid):
+    # The service can transfer ownership, but cannot chmod files it no longer owns.
+    os.chmod(path, 0o600)
+    os.chown(path, uid, -1)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--uid", type=int)
@@ -308,8 +314,7 @@ def main():
     try:
         with Server(str(path), Handler) as server:
             server.monitor = monitor
-            os.chown(path, args.uid, -1)
-            os.chmod(path, 0o600)
+            configure_control_socket(path, args.uid)
             deadline = time.monotonic()
             while not stopping:
                 if time.monotonic() >= deadline:

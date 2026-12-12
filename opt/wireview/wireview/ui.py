@@ -11,8 +11,10 @@ import cairo
 import gi
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
 gi.require_foreign("cairo")
-from gi.repository import GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
 from .protocol import request
 from .service import RANGES, history_horizon
@@ -267,6 +269,7 @@ class Dashboard(Gtk.Application):
             existing.present()
             return
         self.window = Gtk.ApplicationWindow(application=self, title="Wireview")
+        self.window.set_icon_name("io.wireview.Desktop")
         self.window.set_default_size(1120, 740)
         self.provider = Gtk.CssProvider()
         self.provider.load_from_data(CSS.encode())
@@ -277,7 +280,11 @@ class Dashboard(Gtk.Application):
         topbar = Gtk.HeaderBar()
         topbar.add_css_class("topbar")
         self.window.set_titlebar(topbar)
-        brand = icon_label("Wireview", "network-wired-symbolic")
+        brand = box(False, 6)
+        icon = Path(__file__).with_name("io.wireview.Desktop.svg")
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(icon), 26, 26, True)
+        brand.append(Gtk.Image.new_from_paintable(Gdk.Texture.new_for_pixbuf(pixbuf)))
+        brand.append(label("Wireview"))
         brand.add_css_class("brand")
         topbar.pack_start(brand)
         nav = box(False, 3)
