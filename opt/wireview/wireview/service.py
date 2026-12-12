@@ -12,7 +12,7 @@ import struct
 import time
 
 from .linux import APP, Kernel, LinkCounters, PIN, UNKNOWN
-from .insights import Geography, Hardware, local_neighbors, summarize_destinations
+from .insights import Geography, Hardware, address_scope, local_neighbors, summarize_destinations
 from .protocol import MAX_REQUEST, SOCKET
 from .store import DAY, RETENTION, TOTAL, UNATTRIBUTED, History
 
@@ -20,6 +20,11 @@ LOG = logging.getLogger(__name__)
 RANGES = {"5 min": (300, 2), "1 hour": (3600, 60), "24 hours": (DAY, 300),
           "7 days": (7 * DAY, 3600), "30 days": (30 * DAY, 14400),
           "90 days": (RETENTION, 43200)}
+
+
+def history_horizon(span):
+    """Maximum distance into history from the current time."""
+    return min(RETENTION - span, DAY) if span <= 3600 else RETENTION - span
 
 
 class Monitor:
@@ -42,6 +47,8 @@ class Monitor:
         self.resources = {}
         self.peer_warning = None
         self.details_cache = None
+        self.scopes_cache = None
+        self.navigator_cache = None
         self.restore()
 
     def rule_paths(self, rules):
@@ -161,7 +168,6 @@ class Monitor:
                 start = end - span
                 if not live:
                     bucket = max(60, bucket)
-                if not live:
                     start -= start % 60
                 app = request.get("app", TOTAL)
                 if not isinstance(app, str):
@@ -187,6 +193,29 @@ class Monitor:
                             self.db.destinations(start, end, app, live_destinations), self.geography)
                         self.details_cache = (key, now, detail)
                     response["details"] = self.details_cache[2]
+                if request.get("summary") is True:
+                    key = (span, offset, app)
+                    cache = self.scopes_cache
+                    if cache is None or cache[0] != key or not 0 <= now - cache[1] < 5:
+                        groups = {}
+                        for address, rx, tx in self.db.destination_totals(start, end, app):
+                            totals = groups.setdefault(address_scope(address), [0, 0])
+                            totals[0] += rx
+                            totals[1] += tx
+                        self.scopes_cache = (key, now, groups)
+                    response["scopes"] = self.scopes_cache[2]
+                    key = (span, app)
+                    cache = self.navigator_cache
+                    if cache is None or cache[0] != key or not 0 <= now - cache[1] < 15:
+                        extent = history_horizon(span) + span
+                        begin = now - extent
+                        begin -= begin % 60
+                        step = max(60, ((extent + 9599) // 9600) * 60)
+                        self.navigator_cache = (key, now, {
+                            "start": begin, "end": now, "bucket": step,
+                            "graph": self.db.graph(begin, now, step, app, recent=False),
+                        })
+                    response["navigator"] = self.navigator_cache[2]
                 if request.get("system") == "Devices":
                     response["neighbors"] = local_neighbors()
                 if request.get("system") == "Resources":

@@ -189,3 +189,11 @@ class History:
             WHERE time BETWEEN ? AND ? AND seen >= ? AND (? = '' OR app = ?)
             GROUP BY address, port, protocol
         """, (start, end, minimum_seen, app, app))
+
+    def destination_totals(self, start, end, app=TOTAL):
+        return self.db.execute("""
+            SELECT address, SUM(rx), SUM(tx)
+            FROM destinations
+            WHERE time BETWEEN ? AND ? AND (? = '' OR app = ?)
+            GROUP BY address
+        """, (start - start % 60, end, app, app))
