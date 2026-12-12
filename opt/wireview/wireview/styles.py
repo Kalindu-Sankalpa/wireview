@@ -1,93 +1,146 @@
-"""GTK colors and component styles."""
+"""Semantic colors shared by native GTK controls and plot surfaces."""
+from dataclasses import dataclass
 
-CSS = """
-window { background: #131923; color: #eef2f6; font-family: Sans; }
-headerbar.topbar { background: #1b2432; color: #eef2f6; border-bottom: 1px solid #354157;
-                   padding: 7px 12px; box-shadow: none; }
-.brand { color: #81e8bd; font-size: 18px; font-weight: 800; letter-spacing: -.6px; }
-.muted { color: #9eacbc; }
-.heading { font-size: 23px; font-weight: 800; letter-spacing: -.6px; }
-.connection { font-size: 11px; font-weight: 800; color: #f3c687; background: #423423;
-              border-radius: 10px; padding: 3px 8px; }
-.connection.online { color: #a2efd3; background: #213e3a; }
-.subtitle { color: #9eacbc; font-size: 13px; }
-.content { padding: 12px 18px; }
-.card { background: #1b2432; border: 1px solid #354157; border-radius: 12px; padding: 12px; }
-.traffic-toolbar { padding: 3px 0 8px; border-bottom: 1px solid #354157; }
-.mode-switch { background: #131923; border-radius: 9px; padding: 3px; }
-.traffic-footer { background: #1b2432; border-top: 1px solid #354157; padding: 12px 20px; }
-.total { font-size: 22px; font-weight: 800; }
-.direction-value { font-size: 17px; font-weight: 750; }
-.summary-network { padding-left: 16px; border-left: 1px solid #354157; }
-.summary-network progressbar trough { min-height: 5px; background: #303d50; }
-.summary-network progressbar progress { min-height: 5px; background: #8e98e9; }
+
+_DARK = {
+    "background": "#0a0a0a", "surface": "#111111", "muted": "#a3a3a3",
+    "foreground": "#fafafa", "secondary": "#1c1c1c", "hover": "#262626",
+    "border": "#2b2b2b", "input": "#383838", "selection": "#343434",
+    "primary": "#fafafa", "primary_text": "#171717", "ring": "#a3a3a3",
+    "outline": "#4c4c4c",
+}
+_LIGHT = {
+    "background": "#fafafa", "surface": "#ffffff", "muted": "#626262",
+    "foreground": "#171717", "secondary": "#f4f4f4", "hover": "#eeeeee",
+    "border": "#e3e3e3", "input": "#d4d4d4", "selection": "#ffffff",
+    "primary": "#171717", "primary_text": "#fafafa", "ring": "#737373",
+    "outline": "#c8c8c8",
+}
+
+
+_CSS = """
+window, dialog { background: @wv_background; color: @wv_foreground; font-family: Sans; }
+headerbar.topbar { background: @wv_surface; color: @wv_foreground;
+                  border-bottom: 1px solid @wv_border; padding: 8px 12px; box-shadow: none; }
+.brand { color: @wv_foreground; font-size: 17px; font-weight: 750; letter-spacing: -.4px; }
+.muted, .subtitle, .chip, .state-badge { color: @wv_muted; }
+.subtitle, .chip { font-size: 12px; }
+.heading { font-size: 24px; font-weight: 750; letter-spacing: -.65px; }
+.connection { background: @wv_surface; color: @wv_muted; border: 1px solid @wv_border;
+              border-radius: 7px; padding: 3px 8px; font-size: 11px; font-weight: 700; }
+.connection.online { color: @wv_primary_text; background: @wv_primary; border-color: @wv_primary; }
+.content { padding: 14px 20px; }
+.card { background: @wv_surface; border: 1px solid @wv_border; border-radius: 12px; padding: 14px; }
+.traffic-toolbar { padding: 1px 0 10px; border-bottom: 1px solid @wv_border; }
+.tab-rail { background: @wv_secondary; border-radius: 9px; }
+.traffic-footer { background: @wv_surface; border-top: 1px solid @wv_border; padding: 12px 20px; }
+.total { font-size: 23px; font-weight: 750; letter-spacing: -.55px; }
+.direction-value { font-size: 17px; font-weight: 700; }
+.summary-network { padding-left: 16px; border-left: 1px solid @wv_border; }
+progressbar trough, progressbar progress {
+    min-width: 0; margin: 0; padding: 0; border: 0; border-radius: 999px;
+}
+progressbar trough { background: @wv_secondary; }
+progressbar progress { background: @wv_ring; }
+.summary-network progressbar trough, .summary-network progressbar progress { min-height: 5px; }
 .metric { font-size: 24px; font-weight: 750; }
-.section { font-size: 17px; font-weight: 700; }
-.status { color: #f4bf79; }
-.download { color: #81e8bd; font-weight: 650; }
-.upload { color: #a7b4ff; font-weight: 650; }
-row { background: transparent; border-bottom: 1px solid #293442; }
-list { background: transparent; }
-.table-heading { padding: 8px 13px; border-radius: 7px; background: #232d40; }
-.data-table { border: 1px solid #344156; border-radius: 11px; background: #182130; }
-.data-table row { border-bottom: 1px solid #303b4e; }
+.section { font-size: 16px; font-weight: 700; }
+.status, .accent, .download, .state-badge.blocked { color: @wv_foreground; font-weight: 650; }
+.upload { color: @wv_muted; font-weight: 650; }
+row, list { background: transparent; color: @wv_foreground; }
+row { border-bottom: 1px solid @wv_border; }
+row:hover { background: @wv_secondary; }
+list row image { color: @wv_foreground; }
+.table-heading { padding: 8px 13px; border: 1px solid @wv_border;
+                 border-radius: 8px; background: @wv_secondary; }
+.data-table { border: 1px solid @wv_border; border-radius: 10px; background: @wv_surface; }
 .data-table row:last-child { border-bottom: none; }
-.app-row { padding: 9px 12px; }
+.app-row { padding: 10px 12px; }
 .row-title { font-weight: 700; }
-.state-badge { font-size: 11px; color: #a9b7cc; }
-.state-badge.blocked { color: #ffb3ac; font-weight: 700; }
+.state-badge { font-size: 11px; }
 .table-row { padding: 7px 8px; }
 .breakdown { padding-right: 6px; }
-.chip { font-size: 12px; color: #aebad0; }
-.accent { color: #b2a4ff; }
-button { border-radius: 8px; min-height: 28px; }
-button, row { transition: background-color 160ms ease-out, border-color 160ms ease-out; }
-.traffic-footer scale slider { background: #a9bfd8; border-color: #69849f; }
-.traffic-footer scale trough { background: #30415a; }
-button.nav, button.mode { background: transparent; color: #b6c4d3; border: 0; box-shadow: none;
-                         padding: 5px 9px; font-weight: 600; }
-button.nav:checked { background: #254248; color: #a0f2da; }
-button.mode:checked { background: #2c3850; color: #d9dfff; }
-button.nav:hover, button.mode:hover { background: #303b4f; }
-button.suggested-action { background: #78ddb0; color: #12271f; }
-button.destructive-action { color: #ffabab; }
+.legend { color: @wv_muted; font-size: 12px; }
+entry, searchentry, spinbutton {
+    background: @wv_surface; color: @wv_foreground; border: 1px solid @wv_input;
+    border-radius: 7px; box-shadow: none;
+}
+entry:focus-within, searchentry:focus-within, spinbutton:focus-within {
+    border-color: @wv_ring; box-shadow: 0 0 0 2px alpha(@wv_ring, .25);
+}
+button, dropdown > button {
+    min-height: 28px; border-radius: 7px; background: @wv_surface; color: @wv_foreground;
+    border: 1px solid @wv_input; box-shadow: none; font-weight: 600; padding: 5px 10px;
+}
+button:hover, dropdown > button:hover { background: @wv_hover; }
+button:checked { color: @wv_foreground; background: @wv_secondary; border-color: @wv_ring; }
+button:focus-visible, dropdown > button:focus-visible {
+    outline: 2px solid @wv_ring; outline-offset: 1px;
+}
+button:disabled { opacity: .48; }
+headerbar.topbar windowcontrols > button {
+    min-height: 28px; min-width: 28px; padding: 0; border: 0; background: transparent;
+}
+headerbar.topbar windowcontrols > button > image {
+    background: transparent; color: @wv_muted; border: 0; box-shadow: none;
+}
+headerbar.topbar windowcontrols > button:hover { background: @wv_hover; }
+button.rail-tab { background: transparent; color: @wv_muted; border: 0;
+                  padding: 4px 10px; box-shadow: none; }
+button.rail-tab:hover { color: @wv_foreground; background: @wv_hover; }
+button.rail-tab:checked { color: @wv_foreground; background: transparent; }
+button.suggested-action { background: @wv_primary; color: @wv_primary_text;
+                          border-color: @wv_primary; }
+button.suggested-action:hover { background: alpha(@wv_primary, .85); }
+button.destructive-action { border-color: @wv_outline; color: @wv_foreground; }
+button.destructive-action:hover { background: @wv_secondary; border-color: @wv_ring; }
+.traffic-footer scale slider { background: @wv_primary; border-color: @wv_ring; }
+.traffic-footer scale trough { background: @wv_secondary; border-color: @wv_border; }
+.traffic-footer scale highlight { background: @wv_ring; }
+popover contents, tooltip.background {
+    background: @wv_surface; color: @wv_foreground; border: 1px solid @wv_border;
+    border-radius: 9px;
+}
+popover list row:selected { background: @wv_secondary; color: @wv_foreground; }
+popover list, popover list row { color: @wv_foreground; }
 """
 
-LIGHT_CSS = """
-window { background: #f5f5f0; color: #1b283a; }
-headerbar.topbar, .traffic-footer { background: #fffefa; border-color: #c9d2dc; color: #1b283a; }
-.traffic-toolbar, .summary-network { border-color: #d4ddeb; }
-.mode-switch { background: #ecedf2; }
-.summary-network progressbar trough { background: #e2e7ef; }
-.summary-network progressbar progress { background: #6659a6; }
-.brand, .download { color: #006858; }
-.muted, .subtitle, .chip { color: #4d6078; }
-.upload, .accent { color: #5744a3; }
-.card { background: #fff; border-color: #d4ddeb; }
-.connection { background: #f6e9d1; color: #805523; }
-.connection.online { background: #d7ece4; color: #125944; }
-.table-heading { background: #e8edf4; }
-.data-table { background: #fffefa; border-color: #c9d2dc; }
-.data-table row { border-color: #d4ddeb; }
-.state-badge { color: #4e6079; }
-.state-badge.blocked { color: #8d3225; }
-list, list row, list row image, popover contents { color: #1b283a; }
-popover contents { background: #fffefa; border-color: #c9d2dc; }
-entry, searchentry, spinbutton {
-    background: #fffefa; color: #1b283a; border-color: #aebdce; box-shadow: none;
+
+_MOTION_CSS = """
+button, row, entry, searchentry, spinbutton, dropdown > button {
+    transition: color 160ms ease-out, background-color 160ms ease-out,
+                border-color 160ms ease-out, box-shadow 160ms ease-out;
 }
-button { background: #f5f6f8; color: #263956; border-color: #b6c4d3; box-shadow: none; }
-button:hover { background: #e9edf3; }
-button:checked { background: #dfe8f2; color: #263956; }
-button.nav, button.mode { color: #35465c; }
-button.nav:hover, button.mode:hover { background: #e2e7ef; }
-button.nav:checked { background: #d4e8e4; color: #145054; }
-button.mode:checked { background: #dadff1; color: #303c70; }
-button.destructive-action { background: #f8e9e5; color: #8d3225; border-color: #dfa796; }
-button.destructive-action:hover { background: #f3d8d0; }
-button.suggested-action { background: #d4e9df; color: #174d3b; border-color: #9ecbb9; }
-.traffic-footer scale slider { background: #fff; border-color: #667c9a; }
-.traffic-footer scale trough { background: #c9d5e4; }
-.status { color: #8d3225; }
-row { border-color: #d4ddeb; }
 """
+
+
+def theme_css(light, motion=True):
+    tokens = _LIGHT if light else _DARK
+    declarations = "".join(f"@define-color wv_{key} {value};\n" for key, value in tokens.items())
+    return declarations + _CSS + (_MOTION_CSS if motion else "")
+
+
+@dataclass(frozen=True)
+class DrawPalette:
+    ink: float
+    rule: float
+    download: float
+    upload: float
+    ocean: float
+    land: float
+    track: float
+    marker: float
+    tab: float
+    tab_border: float
+
+
+_DARK_PLOT = DrawPalette(.64, .18, .95, .62, .055, .24, .065, .84, .204, .30)
+_LIGHT_PLOT = DrawPalette(.39, .87, .12, .39, .95, .77, .96, .24, 1., .84)
+
+
+def draw_palette(light):
+    return _LIGHT_PLOT if light else _DARK_PLOT
+
+
+def gray(value):
+    return (value, value, value)

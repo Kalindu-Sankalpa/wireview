@@ -22,7 +22,8 @@ from .demo import Demo
 from .app_list import AppTable
 from .formatting import size
 from .map_geometry import route_segments, system_origin
-from .styles import CSS, LIGHT_CSS
+from .motion_tabs import MotionTabs
+from .styles import draw_palette, gray, theme_css
 from .timeline import LIVE_BUFFER, MAX_EDGE_HOLD, LiveClock, Playhead, fade_progress, time_ticks, traffic_curves
 
 SECTIONS = (
@@ -164,8 +165,9 @@ class Dashboard(Gtk.Application):
         self.window.set_icon_name("io.wireview.Desktop")
         self.window.set_default_size(1120, 740)
         self.provider = Gtk.CssProvider()
-        self.provider.load_from_data((CSS + (LIGHT_CSS if self.light else "")).encode())
+        self.provider.load_from_data(theme_css(self.light, self.motion_enabled()).encode())
         Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", not self.light)
+        Gtk.Settings.get_default().connect("notify::gtk-enable-animations", self.motion_preference_changed)
         Gtk.StyleContext.add_provider_for_display(self.window.get_display(), self.provider,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         root = box(True)
@@ -179,8 +181,8 @@ class Dashboard(Gtk.Application):
         brand.append(label("Wireview"))
         brand.add_css_class("brand")
         topbar.pack_start(brand)
-        nav = box(False, 3)
-        topbar.set_title_widget(nav)
+        self.nav_rail = MotionTabs(lambda: self.light)
+        topbar.set_title_widget(self.nav_rail)
         self.content = box(True, 9)
         self.content.add_css_class("content")
         self.content.set_vexpand(True)
@@ -202,16 +204,20 @@ class Dashboard(Gtk.Application):
         previous = None
         for name, title, icon in SECTIONS:
             toggle = Gtk.ToggleButton(child=icon_label(title, icon))
-            toggle.add_css_class("nav")
             toggle.set_tooltip_text(title)
             if previous:
                 toggle.set_group(previous)
             previous = toggle
+            self.nav_rail.append(toggle)
             toggle.connect("toggled", self.switch, name)
-            nav.append(toggle)
             self.nav_buttons[name] = toggle
-        toggler = Gtk.ToggleButton(icon_name="weather-clear-night-symbolic" if self.light
-                                   else "weather-clear-symbolic", active=self.light)
+        self.theme_icons = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_UP_DOWN,
+                                     transition_duration=160)
+        for name, icon in (("light", "weather-clear-night-symbolic"), ("dark", "weather-clear-symbolic")):
+            glyph = Gtk.Image.new_from_icon_name(icon)
+            self.theme_icons.add_named(glyph, name)
+        self.theme_icons.set_visible_child_name("light" if self.light else "dark")
+        toggler = Gtk.ToggleButton(child=self.theme_icons, active=self.light)
         toggler.set_tooltip_text("Use dark theme" if self.light else "Use light theme")
         toggler.connect("toggled", self.change_theme)
         topbar.pack_end(toggler)
@@ -223,31 +229,41 @@ class Dashboard(Gtk.Application):
         bar = Gtk.CenterBox()
         bar.add_css_class("traffic-toolbar")
         bar.set_start_widget(self.build_filter())
-        modes = box(False, 3)
-        modes.add_css_class("mode-switch")
+        self.mode_rail = MotionTabs(lambda: self.light)
         self.mode_buttons = {}
         previous = None
         for name, title, icon in TRAFFIC_MODES:
             toggle = Gtk.ToggleButton(child=icon_label(title, icon))
-            toggle.add_css_class("mode")
             if previous:
                 toggle.set_group(previous)
             previous = toggle
-            modes.append(toggle)
+            self.mode_rail.append(toggle)
             self.mode_buttons[name] = toggle
         self.mode_buttons[self.mode].set_active(True)
         for name, toggle in self.mode_buttons.items():
             toggle.connect("toggled", self.select_mode, name)
-        bar.set_center_widget(modes)
+        bar.set_center_widget(self.mode_rail)
         self.range_select = Gtk.DropDown.new_from_strings(list(RANGES))
         self.range_select.set_selected(list(RANGES).index(self.interval))
         self.range_select.connect("notify::selected", self.select_range)
         bar.set_end_widget(self.range_select)
         chart_card.append(bar)
+        chart_header = box(False, 14)
         self.chart_caption = label("Computer-wide link totals", "muted")
+        self.chart_caption.set_hexpand(True)
         self.chart_caption.set_tooltip_text("The five-minute view buffers incoming samples briefly "
                                              "to keep the line aligned with the live edge.")
-        chart_card.append(self.chart_caption)
+        chart_header.append(self.chart_caption)
+        self.chart_legend = box(False, 14)
+        for text, upload in (("Download", False), ("Upload", True)):
+            key = box(False, 6)
+            line = Gtk.DrawingArea(content_width=17, content_height=8, valign=Gtk.Align.CENTER)
+            line.set_draw_func(self.draw_legend_line, upload)
+            key.append(line)
+            key.append(label(text, "legend"))
+            self.chart_legend.append(key)
+        chart_header.append(self.chart_legend)
+        chart_card.append(chart_header)
         self.chart = Gtk.DrawingArea(content_height=238, hexpand=True, vexpand=True)
         self.chart.set_draw_func(self.draw)
         self.chart.connect("map", lambda *_: self.sync_graph_motion())
@@ -624,21 +640,40 @@ class Dashboard(Gtk.Application):
     def change_theme(self, toggle):
         self.light = toggle.get_active()
         Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", not self.light)
-        self.provider.load_from_data((CSS + (LIGHT_CSS if self.light else "")).encode())
-        toggle.set_icon_name("weather-clear-night-symbolic" if self.light else "weather-clear-symbolic")
+        self.provider.load_from_data(theme_css(self.light, self.motion_enabled()).encode())
+        self.theme_icons.set_visible_child_name("light" if self.light else "dark")
         toggle.set_tooltip_text("Use dark theme" if self.light else "Use light theme")
         self.chart.queue_draw()
         self.map.queue_draw()
         self.navigator.queue_draw()
+        self.nav_rail.redraw()
+        self.mode_rail.redraw()
+        self.chart_legend.queue_draw()
         self.save_preferences()
+
+    def motion_preference_changed(self, *_):
+        self.provider.load_from_data(theme_css(self.light, self.motion_enabled()).encode())
+        self.sync_graph_motion()
+        self.chart.queue_draw()
+        self.nav_rail.redraw()
+        self.mode_rail.redraw()
 
     def select_mode(self, toggle, name):
         if not toggle.get_active():
             return
         self.mode = name
+        self.chart_legend.set_visible(name == "Timeline")
         self.views.set_visible_child_name(self.mode)
         self.render()
         self.refresh()
+
+    def draw_legend_line(self, _area, cr, width, height, upload):
+        palette = draw_palette(self.light)
+        cr.set_source_rgb(*gray(palette.upload if upload else palette.download))
+        cr.set_line_width(1.5 if upload else 2.2)
+        cr.move_to(0, height / 2)
+        cr.line_to(width, height / 2)
+        cr.stroke()
 
     def toggle_live_map(self, toggle):
         self.live_map = toggle.get_active()
@@ -1019,7 +1054,8 @@ class Dashboard(Gtk.Application):
                 container.append(record)
 
     def draw_map(self, area, cr, width, height):
-        cr.set_source_rgb(*((.88, .93, .99) if self.light else (.075, .12, .20)))
+        palette = draw_palette(self.light)
+        cr.set_source_rgb(*gray(palette.ocean))
         cr.paint()
         scale, cx, cy = self.map_transform(width, height)
 
@@ -1027,7 +1063,7 @@ class Dashboard(Gtk.Application):
             return cx + lon * scale, cy - (lat - 1) * scale
 
         cr.set_line_width(1)
-        cr.set_source_rgba(.46, .59, .78, .22)
+        cr.set_source_rgba(*gray(.53), .22)
         for lon in range(-180, 181, 30):
             cr.move_to(*project(-84, lon))
             cr.line_to(*project(84, lon))
@@ -1035,7 +1071,7 @@ class Dashboard(Gtk.Application):
             cr.move_to(*project(lat, -180))
             cr.line_to(*project(lat, 180))
         cr.stroke()
-        cr.set_source_rgb(*((.61, .70, .83) if self.light else (.18, .27, .40)))
+        cr.set_source_rgb(*gray(palette.land))
         for ring in self.land:
             cr.move_to(*project(ring[0][1], ring[0][0]))
             for lon, lat in ring[1:]:
@@ -1049,8 +1085,7 @@ class Dashboard(Gtk.Application):
             origin = self.map_origin[:2]
             for point in points:
                 weight = math.sqrt((point["rx"] + point["tx"]) / biggest)
-                cr.set_source_rgba(*((.18, .40, .64) if self.light else (.48, .70, .99)),
-                                   .32 + .34 * weight)
+                cr.set_source_rgba(*gray(palette.marker), .40 + .39 * weight)
                 cr.set_line_width(1.1 + .9 * weight)
                 for segment in route_segments(origin, (point["lat"], point["lon"])):
                     cr.move_to(*project(*segment[0]))
@@ -1060,9 +1095,9 @@ class Dashboard(Gtk.Application):
             x, y = project(*origin)
             cr.new_sub_path()
             cr.arc(x, y, 5, 0, 2 * math.pi)
-            cr.set_source_rgb(*((.14, .32, .59) if self.light else (.69, .83, 1)))
+            cr.set_source_rgb(*gray(palette.download))
             cr.fill_preserve()
-            cr.set_source_rgb(*((.98, .99, 1) if self.light else (.09, .12, .20)))
+            cr.set_source_rgb(*gray(palette.ocean))
             cr.set_line_width(1.5)
             cr.stroke()
         cr.set_font_size(11)
@@ -1072,9 +1107,9 @@ class Dashboard(Gtk.Application):
             radius = 4 + 10 * math.sqrt((point["rx"] + point["tx"]) / biggest)
             cr.new_sub_path()
             cr.arc(x, y, radius, 0, 2 * math.pi)
-            cr.set_source_rgba(.49, .92, .72, .52)
+            cr.set_source_rgba(*gray(palette.marker), .42)
             cr.fill_preserve()
-            cr.set_source_rgb(*((.09, .44, .35) if self.light else (.62, .99, .84)))
+            cr.set_source_rgb(*gray(palette.download))
             cr.stroke()
             if len(labeled) < 6 and all(math.hypot(x - px, y - py) > 70 for px, py in labeled):
                 cr.move_to(x + radius + 4, y + 4)
@@ -1171,7 +1206,8 @@ class Dashboard(Gtk.Application):
         self.history_position.set_value(round(1000 * offset / horizon))
 
     def draw_navigator(self, _area, cr, width, height):
-        cr.set_source_rgb(*((.90, .92, .94) if self.light else (.085, .108, .152)))
+        palette = draw_palette(self.light)
+        cr.set_source_rgb(*gray(palette.track))
         cr.paint()
         navigator = (self.data or {}).get("navigator", {})
         if not navigator:
@@ -1185,9 +1221,9 @@ class Dashboard(Gtk.Application):
             for point in points:
                 x = width * (point[0] - start) / extent
                 bottom = height - 2
-                for value, color in ((point[1], (.27, .70, .60)), (point[2], (.53, .45, .77))):
+                for value, color in ((point[1], palette.download), (point[2], palette.upload)):
                     level = (height - 4) * value / highest
-                    cr.set_source_rgb(*color)
+                    cr.set_source_rgba(*gray(color), .65)
                     cr.rectangle(x, bottom - level, band, level)
                     cr.fill()
                     bottom -= level
@@ -1195,10 +1231,10 @@ class Dashboard(Gtk.Application):
         end_at = self.history_at if self.history_at is not None else end
         right = min(width, max(0, width * (end_at - start) / extent))
         left = max(0, min(right - 4, right - width * span / extent))
-        cr.set_source_rgba(.52, .58, .94, .25)
+        cr.set_source_rgba(*gray(palette.download), .12)
         cr.rectangle(left, 0, right - left, height)
         cr.fill_preserve()
-        cr.set_source_rgba(.47, .49, .91, .9)
+        cr.set_source_rgba(*gray(palette.download), .78)
         cr.set_line_width(1.5)
         cr.stroke()
 
@@ -1261,16 +1297,17 @@ class Dashboard(Gtk.Application):
         left, right, top, bottom = 72, width - 14, 18, height - 30
         if right <= left or bottom <= top:
             return
+        palette = draw_palette(self.light)
         cr.set_font_size(11)
         if frame is None:
-            cr.set_source_rgb(.62, .68, .74)
+            cr.set_source_rgb(*gray(palette.ink))
             cr.move_to(left, height / 2)
             cr.show_text("No measurements in this range")
             return
         start, end, maximum, series = frame
         span = max(1, end - start)
-        ink = (.29, .36, .46) if self.light else (.62, .68, .74)
-        grid = (.81, .85, .92) if self.light else (.20, .25, .31)
+        ink = gray(palette.ink)
+        grid = gray(palette.rule)
         for i in range(5):
             y = bottom - (bottom - top) * i / 4
             cr.set_source_rgb(*grid)
@@ -1298,9 +1335,11 @@ class Dashboard(Gtk.Application):
             cr.line_to(x, bottom)
             cr.stroke()
             caption = datetime.fromtimestamp(tick).strftime("%b %d" if span >= 86400 else "%H:%M")
-            cr.set_source_rgb(*ink)
-            cr.move_to(x - cr.text_extents(caption).width / 2, height - 8)
-            cr.show_text(caption)
+            half = cr.text_extents(caption).width / 2
+            if left + half <= x <= right - half:
+                cr.set_source_rgb(*ink)
+                cr.move_to(x - half, height - 8)
+                cr.show_text(caption)
         cr.restore()
         cr.save()
         cr.rectangle(left, top, right - left, bottom - top + 2)
@@ -1308,7 +1347,8 @@ class Dashboard(Gtk.Application):
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
 
-        def paint(origin, curves, color):
+        def paint(origin, curves, value, upload):
+            color = gray(value)
             first = project(origin)
             if not curves:
                 cr.new_path()
@@ -1325,20 +1365,18 @@ class Dashboard(Gtk.Application):
             cr.line_to(first[0], bottom)
             cr.close_path()
             fill = cairo.LinearGradient(0, top, 0, bottom)
-            fill.add_color_stop_rgba(0, *color, .58)
-            fill.add_color_stop_rgba(1, *color, .12)
+            fill.add_color_stop_rgba(0, *color, .15 if upload else .26)
+            fill.add_color_stop_rgba(1, *color, 0.)
             cr.set_source(fill)
             cr.fill()
             cr.set_source_rgb(*color)
-            cr.set_line_width(2)
+            cr.set_line_width(1.5 if upload else 2.2)
             cr.append_path(outline)
             cr.stroke()
 
-        colors = ((2, (.37, .25, .72)), (1, (.05, .52, .45))) if self.light else (
-            (2, (.64, .54, .99)), (1, (.32, .91, .72)))
-        for index, color in colors:
+        for index, color in ((1, palette.download), (2, palette.upload)):
             for origin, curves in series[index]:
-                paint(origin, curves, color)
+                paint(origin, curves, color, index == 2)
         cr.restore()
 
 
