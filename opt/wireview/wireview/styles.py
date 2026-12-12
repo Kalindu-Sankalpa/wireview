@@ -30,6 +30,8 @@ headerbar.topbar { background: @wv_surface; color: @wv_foreground;
               border-radius: 7px; padding: 3px 8px; font-size: 11px; font-weight: 700; }
 .connection.online { color: @wv_primary_text; background: @wv_primary; border-color: @wv_primary; }
 .content { padding: 14px 20px; }
+.content.map-expanded { padding: 6px 10px; }
+.content.map-expanded .card { padding: 8px; border: 0; }
 .card { background: @wv_surface; border: 1px solid @wv_border; border-radius: 12px; padding: 14px; }
 .traffic-toolbar { padding: 1px 0 10px; border-bottom: 1px solid @wv_border; }
 .tab-rail { background: @wv_secondary; border-radius: 9px; }

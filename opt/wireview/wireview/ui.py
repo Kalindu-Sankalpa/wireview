@@ -21,7 +21,7 @@ from .ranges import RANGES, history_horizon
 from .demo import Demo
 from .app_list import AppTable
 from .formatting import size
-from .map_geometry import route_segments, system_origin
+from .map_geometry import MapCamera, connection_arc, system_origin
 from .motion_tabs import MotionTabs
 from .styles import draw_palette, gray, theme_css
 from .timeline import LIVE_BUFFER, MAX_EDGE_HOLD, LiveClock, Playhead, fade_progress, time_ticks, traffic_curves
@@ -100,8 +100,10 @@ class Dashboard(Gtk.Application):
         self.mode = "Timeline"
         self.live_map = False
         self.land = self.load_land()
-        self.map_zoom = 1.
-        self.map_shift = (0., 0.)
+        self.map_land_path = self.build_land_path()
+        self.map_camera = MapCamera()
+        self.map_pointer = None
+        self.drag_anchor = None
         self.light = preferences.get("light") is True
         self.default_origin = system_origin()
         self.map_origin = self.default_origin
@@ -162,6 +164,10 @@ class Dashboard(Gtk.Application):
             existing.present()
             return
         self.window = Gtk.ApplicationWindow(application=self, title="Wireview")
+        self.window.connect("notify::fullscreened", self.map_fullscreen_changed)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.map_shortcuts)
+        self.window.add_controller(keys)
         self.window.set_icon_name("io.wireview.Desktop")
         self.window.set_default_size(1120, 740)
         self.provider = Gtk.CssProvider()
@@ -189,14 +195,14 @@ class Dashboard(Gtk.Application):
         root.append(self.content)
         self.title = label(self.tab, "heading")
         self.content.append(self.title)
-        status_line = box(False, 10)
+        self.status_line = box(False, 10)
         self.connection_badge = label("Connecting", "connection")
-        status_line.append(self.connection_badge)
+        self.status_line.append(self.connection_badge)
         self.status = label("", "subtitle")
         self.status.set_wrap(True)
         self.status.set_hexpand(True)
-        status_line.append(self.status)
-        self.content.append(status_line)
+        self.status_line.append(self.status)
+        self.content.append(self.status_line)
         self.stack = Gtk.Stack(vexpand=True, transition_type=Gtk.StackTransitionType.CROSSFADE,
                                transition_duration=220)
         self.content.append(self.stack)
@@ -340,7 +346,8 @@ class Dashboard(Gtk.Application):
         resources.append(scroll)
         self.stack.add_named(resources, "Resources")
 
-        root.append(self.build_footer())
+        self.footer = self.build_footer()
+        root.append(self.footer)
         self.nav_buttons["Overview"].set_active(True)
         self.window.set_child(root)
         self.window.present()
@@ -466,6 +473,16 @@ class Dashboard(Gtk.Application):
         except (OSError, ValueError, KeyError, TypeError):
             return []
 
+    def build_land_path(self):
+        surface = cairo.RecordingSurface(cairo.CONTENT_COLOR_ALPHA, None)
+        cr = cairo.Context(surface)
+        for ring in self.land:
+            cr.move_to(*ring[0])
+            for point in ring[1:]:
+                cr.line_to(*point)
+            cr.close_path()
+        return cr.copy_path()
+
     def setup_breakdown(self):
         grid = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True)
         grid.add_css_class("breakdown")
@@ -506,17 +523,33 @@ class Dashboard(Gtk.Application):
         self.pick_origin.set_tooltip_text("Place the origin of geographic links on the map")
         self.pick_origin.connect("toggled", self.origin_mode_changed)
         controls.append(self.pick_origin)
-        controls.append(button("−", lambda *_: self.zoom_map(1 / 1.3)))
-        controls.append(button("+", lambda *_: self.zoom_map(1.3)))
-        controls.append(button("Reset", lambda *_: self.zoom_map(None)))
+        for text, tip, factor in (("−", "Zoom out", 1 / 1.3), ("+", "Zoom in", 1.3),
+                                  ("Reset", "Fill the map and reset the view", None)):
+            action = button(text, lambda *_, factor=factor: self.zoom_map(factor))
+            action.set_tooltip_text(tip)
+            controls.append(action)
+        self.fullscreen_button = button("Fullscreen", self.toggle_map_fullscreen)
+        self.fullscreen_button.set_tooltip_text("Open the map fullscreen (F11)")
+        controls.append(self.fullscreen_button)
         wrapper.append(controls)
         self.map = Gtk.DrawingArea(content_height=250, vexpand=True, hexpand=True)
         self.map.set_draw_func(self.draw_map)
-        drag = Gtk.GestureDrag()
-        drag.connect("drag-begin", self.begin_pan)
-        drag.connect("drag-update", self.pan)
-        self.map.add_controller(drag)
-        origin_click = Gtk.GestureClick()
+        self.map.set_cursor_from_name("grab")
+        self.map.set_tooltip_text("Scroll to zoom at the pointer. Click and drag to pan.")
+        self.map_drag = Gtk.GestureDrag(button=Gdk.BUTTON_PRIMARY)
+        self.map_drag.connect("drag-begin", self.begin_pan)
+        self.map_drag.connect("drag-update", self.pan)
+        self.map_drag.connect("drag-end", self.end_pan)
+        self.map.add_controller(self.map_drag)
+        scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", self.scroll_map)
+        self.map.add_controller(scroll)
+        pointer = Gtk.EventControllerMotion()
+        pointer.connect("enter", self.move_map_pointer)
+        pointer.connect("motion", self.move_map_pointer)
+        pointer.connect("leave", self.leave_map)
+        self.map.add_controller(pointer)
+        origin_click = Gtk.GestureClick(button=Gdk.BUTTON_PRIMARY)
         origin_click.connect("released", self.place_origin)
         self.map.add_controller(origin_click)
         wrapper.append(self.map)
@@ -548,20 +581,20 @@ class Dashboard(Gtk.Application):
                                                and self.map_origin != self.default_origin)
 
     def origin_mode_changed(self, toggle):
-        self.map.set_cursor_from_name("crosshair" if toggle.get_active() else None)
+        self.map.set_cursor_from_name("crosshair" if toggle.get_active() else "grab")
         self.update_origin_caption()
 
-    def map_transform(self, width, height):
-        scale = min(width / 360, height / 174) * .94 * self.map_zoom
-        return scale, width / 2 + self.map_shift[0], height / 2 + self.map_shift[1]
+    def move_map_pointer(self, _controller, x, y):
+        self.map_pointer = x, y
+
+    def leave_map(self, *_):
+        self.map_pointer = None
 
     def place_origin(self, _gesture, _presses, x, y):
         if not self.pick_origin.get_active():
             return
-        scale, cx, cy = self.map_transform(self.map.get_width(), self.map.get_height())
-        if scale <= 0:
-            return
-        lat, lon = 1 + (cy - y) / scale, (x - cx) / scale
+        viewport = self.map_camera.viewport(self.map.get_width(), self.map.get_height())
+        lat, lon = viewport.unproject(x, y)
         if -90 <= lat <= 90 and -180 <= lon <= 180:
             self.map_origin = (round(lat, 2), round(lon, 2), "Custom origin")
             self.pick_origin.set_active(False)
@@ -573,6 +606,33 @@ class Dashboard(Gtk.Application):
         self.update_origin_caption()
         self.map.queue_draw()
         self.save_preferences()
+
+    def toggle_map_fullscreen(self, *_):
+        if self.window.is_fullscreen():
+            self.window.unfullscreen()
+        elif self.tab == "Overview" and self.mode == "Map":
+            self.window.fullscreen()
+
+    def map_fullscreen_changed(self, window, _):
+        expanded = window.is_fullscreen()
+        self.footer.set_visible(not expanded)
+        self.status_line.set_visible(not expanded)
+        self.fullscreen_button.set_label("Exit fullscreen" if expanded else "Fullscreen")
+        self.fullscreen_button.set_tooltip_text("Exit fullscreen (Esc)" if expanded
+                                                else "Open the map fullscreen (F11)")
+        if expanded:
+            self.content.add_css_class("map-expanded")
+        else:
+            self.content.remove_css_class("map-expanded")
+
+    def map_shortcuts(self, _controller, key, _hardware_key, _modifiers):
+        if key == Gdk.KEY_Escape and self.window.is_fullscreen():
+            self.window.unfullscreen()
+            return True
+        if key == Gdk.KEY_F11 and self.tab == "Overview" and self.mode == "Map":
+            self.toggle_map_fullscreen()
+            return True
+        return False
 
     def filtered_view(self, name, placeholder, firewall):
         wrapper = box(True, 12)
@@ -662,6 +722,8 @@ class Dashboard(Gtk.Application):
         if not toggle.get_active():
             return
         self.mode = name
+        if name != "Map" and self.window.is_fullscreen():
+            self.window.unfullscreen()
         self.chart_legend.set_visible(name == "Timeline")
         self.views.set_visible_child_name(self.mode)
         self.render()
@@ -700,22 +762,37 @@ class Dashboard(Gtk.Application):
         self.render()
         self.refresh()
 
-    def zoom_map(self, factor):
+    def zoom_map(self, factor, pointer=None):
         if factor is None:
-            self.map_zoom = 1.
-            self.map_shift = (0., 0.)
+            self.map_camera.reset()
         else:
-            self.map_zoom = min(8., max(1., self.map_zoom * factor))
+            width, height = self.map.get_width(), self.map.get_height()
+            x, y = pointer if pointer is not None else (width / 2, height / 2)
+            self.map_camera.zoom_at(width, height, x, y, factor)
         self.map.queue_draw()
+
+    def scroll_map(self, controller, _dx, dy):
+        if not dy:
+            return False
+        wheel = controller.get_unit() == Gdk.ScrollUnit.WHEEL
+        units = -.17 * dy if wheel else -.008 * dy
+        self.zoom_map(math.exp(max(-.8, min(.8, units))), self.map_pointer)
+        return True
 
     def begin_pan(self, *_):
-        self.drag_anchor = self.map_shift
+        if not self.pick_origin.get_active():
+            self.drag_anchor = self.map_camera.viewport(self.map.get_width(), self.map.get_height())
+            self.map.set_cursor_from_name("grabbing")
 
     def pan(self, _gesture, dx, dy):
-        if self.pick_origin.get_active():
+        if self.drag_anchor is None or self.pick_origin.get_active():
             return
-        self.map_shift = (self.drag_anchor[0] + dx, self.drag_anchor[1] + dy)
+        self.map_camera.drag_from(self.drag_anchor, dx, dy)
         self.map.queue_draw()
+
+    def end_pan(self, *_):
+        self.drag_anchor = None
+        self.map.set_cursor_from_name("crosshair" if self.pick_origin.get_active() else "grab")
 
     def metric(self, parent, title, color):
         card = box(True, 6)
@@ -730,6 +807,8 @@ class Dashboard(Gtk.Application):
     def switch(self, toggle, name):
         if toggle.get_active():
             self.tab = name
+            if name != "Overview" and self.window.is_fullscreen():
+                self.window.unfullscreen()
             self.title.set_text(name)
             self.title.set_visible(name != "Overview")
             self.stack.set_visible_child_name(name)
@@ -1057,10 +1136,8 @@ class Dashboard(Gtk.Application):
         palette = draw_palette(self.light)
         cr.set_source_rgb(*gray(palette.ocean))
         cr.paint()
-        scale, cx, cy = self.map_transform(width, height)
-
-        def project(lat, lon):
-            return cx + lon * scale, cy - (lat - 1) * scale
+        viewport = self.map_camera.viewport(width, height)
+        project = viewport.project
 
         cr.set_line_width(1)
         cr.set_source_rgba(*gray(.53), .22)
@@ -1072,27 +1149,31 @@ class Dashboard(Gtk.Application):
             cr.line_to(*project(lat, 180))
         cr.stroke()
         cr.set_source_rgb(*gray(palette.land))
-        for ring in self.land:
-            cr.move_to(*project(ring[0][1], ring[0][0]))
-            for lon, lat in ring[1:]:
-                cr.line_to(*project(lat, lon))
-            cr.close_path()
-            cr.fill()
+        cr.save()
+        cr.translate(*project(0, 0))
+        cr.scale(viewport.scale, -viewport.scale)
+        cr.append_path(self.map_land_path)
+        cr.fill()
+        cr.restore()
 
         points = (self.view_snapshot().get("details") or {}).get("points", [])
         biggest = max((p["rx"] + p["tx"] for p in points), default=1)
         if self.map_origin is not None:
-            origin = self.map_origin[:2]
+            origin = project(*self.map_origin[:2])
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
             for point in points:
                 weight = math.sqrt((point["rx"] + point["tx"]) / biggest)
+                endpoint = project(point["lat"], point["lon"])
+                arc = connection_arc(origin, endpoint, max_lift=34 * viewport.scale)
+                if not arc:
+                    continue
                 cr.set_source_rgba(*gray(palette.marker), .40 + .39 * weight)
                 cr.set_line_width(1.1 + .9 * weight)
-                for segment in route_segments(origin, (point["lat"], point["lon"])):
-                    cr.move_to(*project(*segment[0]))
-                    for coordinate in segment[1:]:
-                        cr.line_to(*project(*coordinate))
-                    cr.stroke()
-            x, y = project(*origin)
+                cr.move_to(*origin)
+                incoming, outgoing, target = arc
+                cr.curve_to(*incoming, *outgoing, *target)
+                cr.stroke()
+            x, y = origin
             cr.new_sub_path()
             cr.arc(x, y, 5, 0, 2 * math.pi)
             cr.set_source_rgb(*gray(palette.download))
