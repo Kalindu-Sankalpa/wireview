@@ -24,8 +24,9 @@ def main():
         while True:
             try:
                 for alert in request("alerts", after=last)["alerts"]:
-                    subprocess.run(["notify-send", "--app-name=Wireview", "--", alert["title"],
-                                    alert["body"]], check=True, timeout=5)
+                    if alert["kind"] in ("app", "limit"):
+                        subprocess.run(["notify-send", "--app-name=Wireview", "--", alert["title"],
+                                        alert["body"]], check=True, timeout=5)
                     last = alert["id"]
                     pending = cursor.with_suffix(".tmp")
                     pending.write_text(str(last))

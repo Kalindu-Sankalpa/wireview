@@ -10,10 +10,12 @@ import struct
 
 APP = struct.Struct("=QII")
 COUNTERS = struct.Struct("=QQ16s")
+PEER = struct.Struct("=16s16sHBBI")
+PEER_BYTES = struct.Struct("=QQQ")
 U64 = struct.Struct("=Q")
 U32 = struct.Struct("=I")
-PIN = Path("/sys/fs/bpf/wireview-v1")
-MAPS = ("owners", "totals", "denied", "lost")
+PIN = Path("/sys/fs/bpf/wireview-v2")
+MAPS = ("owners", "totals", "denied", "lost", "peers")
 CGROUP_PROGRAMS = ("socket_created", "socket_released", "traffic_in", "traffic_out")
 PROGRAMS = (*CGROUP_PROGRAMS, "socket_accepted")
 UNKNOWN = bytes(APP.size)
@@ -159,6 +161,7 @@ class Kernel:
                                          f"Open eBPF map {name}")
             self.seed()
             self.previous, self.loss, _ = self.snapshot()
+            self.previous_peers = self.peer_snapshot()
         except BaseException:
             self.close()
             raise
@@ -283,6 +286,29 @@ class Kernel:
         dropped = loss - self.loss
         self.previous, self.loss = totals, loss
         return delta, names, dropped
+
+    def peer_snapshot(self):
+        observed = {}
+        for key in self.keys("peers", PEER.size, 8192):
+            value = self.lookup("peers", key, PEER_BYTES.size)
+            if value:
+                observed[key] = PEER_BYTES.unpack(value)
+        return observed
+
+    def sample_peers(self):
+        observed = self.peer_snapshot()
+        result = []
+        for key, (rx, tx, created) in observed.items():
+            old_rx, old_tx, old_created = self.previous_peers.get(key, (0, 0, 0))
+            if created != old_created:
+                old_rx = old_tx = 0
+            if rx > old_rx or tx > old_tx:
+                app, raw_address, port, family, protocol, _ = PEER.unpack(key)
+                addr = socket.inet_ntop(socket.AF_INET if family == 4 else socket.AF_INET6,
+                                        raw_address[:4] if family == 4 else raw_address)
+                result.append((app, addr, port, protocol, max(0, rx - old_rx), max(0, tx - old_tx)))
+        self.previous_peers = observed
+        return result
 
     def desired_keys(self, uid, paths):
         trusted_paths = set(paths)

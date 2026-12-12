@@ -12,6 +12,7 @@ import struct
 import time
 
 from .linux import APP, Kernel, LinkCounters, PIN, UNKNOWN
+from .insights import Geography, Hardware, local_neighbors, summarize_destinations
 from .protocol import MAX_REQUEST, SOCKET
 from .store import DAY, RETENTION, TOTAL, UNATTRIBUTED, History
 
@@ -36,6 +37,11 @@ class Monitor:
         self.capture_warning = "Collector is starting."
         self.filter_warning = "Packet filtering is starting."
         self.next_purge = 0
+        self.geography = Geography()
+        self.hardware = Hardware()
+        self.resources = {}
+        self.peer_warning = None
+        self.details_cache = None
         self.restore()
 
     def rule_paths(self, rules):
@@ -71,6 +77,8 @@ class Monitor:
         self.usage_valid = bool(self.interfaces)
         traffic = defaultdict(lambda: (0, 0))
         applications = {}
+        destinations = []
+        self.resources = self.hardware.sample()
         if self.collector is not None:
             if now >= self.next_seed:
                 self.collector.seed()
@@ -103,8 +111,22 @@ class Monitor:
                 self.capture_ok = False
                 self.capture_warning = "Application statistics are incomplete."
                 LOG.warning("Collector sample failed: %s", error)
+            if self.capture_ok and hasattr(self.collector, "sample_peers"):
+                try:
+                    for key, address, port, proto, received, sent in self.collector.sample_peers():
+                        _, _, uid = APP.unpack(key)
+                        if uid not in (self.uid, 0):
+                            continue
+                        path = self.collector.identities.get(key, (None, UNATTRIBUTED))[1]
+                        app = path if uid == self.uid else UNATTRIBUTED
+                        destinations.append((app, address, port, proto, received, sent))
+                    self.peer_warning = None
+                except OSError as error:
+                    LOG.warning("Destination sample failed: %s", error)
+                    self.peer_warning = "Destination measurements are incomplete."
         self.db.ingest(now, (rx, tx), traffic, applications,
-                       link_ok=self.usage_valid, attributed=self.capture_ok)
+                       link_ok=self.usage_valid, attributed=self.capture_ok,
+                       destinations=destinations)
 
     def set_block(self, app, blocked):
         path = self.db.app_path(app)
@@ -118,7 +140,8 @@ class Monitor:
             raise OSError("The executable could not be identified. Open the application and try again.")
         try:
             self.collector.apply_rules(self.uid, self.rule_paths(new))
-            self.db.set_rule(app, blocked)
+            event = (int(time.time()), Path(path).name) if old != new else None
+            self.db.set_rule(app, blocked, event)
         except Exception:
             self.restore()
             raise
@@ -130,23 +153,45 @@ class Monitor:
         match request.get("op"):
             case "snapshot":
                 span, bucket = RANGES.get(request.get("range", "5 min"), (300, 2))
-                start = now - span
-                if span > 300:
+                offset = request.get("offset", 0)
+                if type(offset) is not int or offset < 0:
+                    raise ValueError("Invalid history position.")
+                end = now - min(offset, RETENTION - span)
+                live = span <= 300 and offset == 0
+                start = end - span
+                if not live:
+                    bucket = max(60, bucket)
+                if not live:
                     start -= start % 60
                 app = request.get("app", TOTAL)
                 if not isinstance(app, str):
                     raise ValueError("Invalid application.")
-                return {"now": now, "start": start, "bucket": bucket,
-                        "graph": self.db.graph(start, now, bucket, app),
-                        "apps": self.db.usage(start, now, live=span <= 300),
+                response = {"now": end, "start": start, "bucket": bucket,
+                        "graph": self.db.graph(start, end, bucket, app, recent=live),
+                        "apps": self.db.usage(start, end, live=live),
                         "alerts": self.db.alerts(), "budget": self.db.budget(now),
                         "status": {"capture": self.capture_ok,
                                    "warning": self.capture_warning,
                                    "filter": self.filter_ok,
                                    "filter_warning": self.filter_warning,
+                                   "peer_warning": self.peer_warning,
                                    "links": self.interfaces},
                         "saved": sorted(self.db.rules()),
                         "active": sorted(self.applied) if self.filter_ok else []}
+                if request.get("details") is True:
+                    live_destinations = request.get("live") is True and not offset
+                    key = (span, offset, app, live_destinations)
+                    cache = self.details_cache
+                    if cache is None or cache[0] != key or not 0 <= now - cache[1] < 5:
+                        detail = summarize_destinations(
+                            self.db.destinations(start, end, app, live_destinations), self.geography)
+                        self.details_cache = (key, now, detail)
+                    response["details"] = self.details_cache[2]
+                if request.get("system") == "Devices":
+                    response["neighbors"] = local_neighbors()
+                if request.get("system") == "Resources":
+                    response["resources"] = self.resources
+                return response
             case "alerts":
                 after = request.get("after", 0)
                 if type(after) is not int or after < 0:
