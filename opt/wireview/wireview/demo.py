@@ -29,11 +29,12 @@ class Demo:
         start = now - span
         graph = []
         names = ["Firefox", "Steam", "Ubuntu Software", "Discord", "System services"]
-        for i in range(span // bucket + 1):
-            shape = 0.12 + abs(math.sin(i * .14)) * .47 + abs(math.sin(i * .39)) * .12
-            burst = math.exp(-((i % 101 - 58) / 15) ** 2) * .50
+        for stamp in range(((start + bucket - 1) // bucket) * bucket, now + 1, bucket):
+            phase = (stamp % 3600) / 2
+            shape = .14 + (1 + math.sin(phase * .19)) * .23 + (1 + math.sin(phase * .36)) * .07
+            burst = math.exp(-((phase % 101 - 58) / 15) ** 2) * .50
             scale = .4 if data["app"] else 1
-            graph.append([start + i * bucket, int((shape + burst) * 950000 * bucket * scale),
+            graph.append([stamp, int((shape + burst) * 950000 * bucket * scale),
                           int((shape / 2 + burst / 3) * 720000 * bucket * scale), bucket])
         apps = [{"id": name, "name": name, "path": f"/demo/{name.lower().replace(' ', '-')}",
                  "rx": 64_500_000 // (i + 1), "tx": 6_310_000 // (i + 1)}

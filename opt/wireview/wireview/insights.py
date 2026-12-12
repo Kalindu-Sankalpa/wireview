@@ -7,6 +7,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from .map_geometry import timezone_points
+
 LOCAL = tuple(ip_network(value) for value in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
     "127.0.0.0/8", "fc00::/7", "fe80::/10", "::1/128",
@@ -65,18 +67,34 @@ def summarize_destinations(rows, geography):
         "points": [{"lat": lat, "lon": lon, "name": name, "rx": rx, "tx": tx}
                    for (lat, lon, name), (rx, tx) in ranking(points, 100)],
         "geo": geography.reader is not None,
+        "geo_source": getattr(geography, "source", None),
     }
 
 
 class Geography:
     def __init__(self, path="/etc/wireview/geoip.mmdb"):
         self.reader = None
-        if Path(path).is_file():
+        self.source = None
+        self.country_points = {}
+        for code, lat, lon in timezone_points().values():
+            self.country_points.setdefault(code, (lat, lon))
+        try:
+            points = Path(__file__).with_name("country-points.json")
+            self.country_points.update(json.loads(points.read_text()))
+        except (OSError, ValueError):
+            pass
+        try:
+            import maxminddb
+        except ImportError:
+            return
+        bundled = Path(__file__).with_name("dbip-country-lite.mmdb")
+        for candidate, source in ((Path(path), "custom"), (bundled, "db-ip")):
             try:
-                import maxminddb
-                self.reader = maxminddb.open_database(path)
-            except (ImportError, OSError, ValueError):
-                pass
+                self.reader = maxminddb.open_database(str(candidate))
+            except (OSError, ValueError, maxminddb.InvalidDatabaseError):
+                continue
+            self.source = source
+            break
 
     @lru_cache(maxsize=8192)
     def lookup(self, address):
@@ -84,13 +102,18 @@ class Geography:
             return {}
         try:
             data = self.reader.get(address) or {}
-            country = data.get("country", {})
+            country = data.get("country") or data.get("registered_country") or {}
             location = data.get("location", {})
             lat, lon = location.get("latitude"), location.get("longitude")
-            result = {"country": country.get("names", {}).get("en", "Unknown location")}
+            code = country.get("iso_code", "")
+            result = {"country": country.get("names", {}).get("en", code or "Unknown location")}
             if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
                 if -90 <= lat <= 90 and -180 <= lon <= 180:
                     result.update(lat=lat, lon=lon)
+                    return result
+            if code in self.country_points:
+                lat, lon = self.country_points[code]
+                result.update(lat=lat, lon=lon)
             return result
         except (ValueError, OSError):
             return {}

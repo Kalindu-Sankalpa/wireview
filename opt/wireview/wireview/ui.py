@@ -21,7 +21,9 @@ from .ranges import RANGES, history_horizon
 from .demo import Demo
 from .app_list import AppTable
 from .formatting import size
+from .map_geometry import route_segments, system_origin
 from .styles import CSS, LIGHT_CSS
+from .timeline import LiveClock, time_ticks, traffic_curves
 
 SECTIONS = (
     ("Overview", "Traffic", "utilities-system-monitor-symbolic"),
@@ -100,6 +102,13 @@ class Dashboard(Gtk.Application):
         self.map_zoom = 1.
         self.map_shift = (0., 0.)
         self.light = preferences.get("light") is True
+        self.default_origin = system_origin()
+        self.map_origin = self.default_origin
+        saved_origin = preferences.get("map_origin")
+        if (isinstance(saved_origin, list) and len(saved_origin) == 2
+                and all(type(value) in (int, float) for value in saved_origin)
+                and -90 <= saved_origin[0] <= 90 and -180 <= saved_origin[1] <= 180):
+            self.map_origin = (*saved_origin, "Custom origin")
         self.offset = 0
         self.history_origin = None
         self.history_at = None
@@ -113,6 +122,13 @@ class Dashboard(Gtk.Application):
         self.pending = False
         self.action_pending = False
         self.row_signature = None
+        self.last_poll = 0.
+        self.live_clock = None
+        self.chart_tick = None
+        self.curve_source = None
+        self.curve_key = None
+        self.curve_points = []
+        self.curves = {}
 
     def load_preferences(self):
         if self.demo:
@@ -128,8 +144,10 @@ class Dashboard(Gtk.Application):
             return
         try:
             self.preferences_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            GLib.file_set_contents(str(self.preferences_path),
-                                   json.dumps({"light": self.light, "range": self.interval}).encode())
+            settings = {"light": self.light, "range": self.interval}
+            if self.map_origin != self.default_origin and self.map_origin is not None:
+                settings["map_origin"] = list(self.map_origin[:2])
+            GLib.file_set_contents(str(self.preferences_path), json.dumps(settings).encode())
         except (OSError, GLib.Error):
             pass
 
@@ -224,6 +242,8 @@ class Dashboard(Gtk.Application):
         chart_card.append(self.chart_caption)
         self.chart = Gtk.DrawingArea(content_height=238, hexpand=True, vexpand=True)
         self.chart.set_draw_func(self.draw)
+        self.chart.connect("map", lambda *_: self.sync_graph_motion())
+        self.chart.connect("unmap", lambda *_: self.sync_graph_motion())
         pointer = Gtk.EventControllerMotion()
         pointer.connect("motion", self.chart_motion)
         self.chart.add_controller(pointer)
@@ -300,7 +320,7 @@ class Dashboard(Gtk.Application):
         self.window.set_child(root)
         self.window.present()
         self.refresh()
-        GLib.timeout_add_seconds(2, self.refresh)
+        GLib.timeout_add(250, self.poll)
 
     def build_filter(self):
         filter_content = icon_label("Filter", "view-filter-symbolic")
@@ -457,6 +477,10 @@ class Dashboard(Gtk.Application):
         self.live_toggle.set_tooltip_text("Show destinations observed in the last 30 seconds")
         self.live_toggle.connect("toggled", self.toggle_live_map)
         controls.append(self.live_toggle)
+        self.pick_origin = Gtk.ToggleButton(label="Set origin")
+        self.pick_origin.set_tooltip_text("Place the origin of geographic links on the map")
+        self.pick_origin.connect("toggled", self.origin_mode_changed)
+        controls.append(self.pick_origin)
         controls.append(button("−", lambda *_: self.zoom_map(1 / 1.3)))
         controls.append(button("+", lambda *_: self.zoom_map(1.3)))
         controls.append(button("Reset", lambda *_: self.zoom_map(None)))
@@ -467,8 +491,63 @@ class Dashboard(Gtk.Application):
         drag.connect("drag-begin", self.begin_pan)
         drag.connect("drag-update", self.pan)
         self.map.add_controller(drag)
+        origin_click = Gtk.GestureClick()
+        origin_click.connect("released", self.place_origin)
+        self.map.add_controller(origin_click)
         wrapper.append(self.map)
+        foot = box(False, 10)
+        self.origin_caption = label("", "muted")
+        self.origin_caption.set_hexpand(True)
+        self.origin_caption.set_wrap(True)
+        foot.append(self.origin_caption)
+        self.default_origin_button = button("Use time zone", self.restore_map_origin)
+        foot.append(self.default_origin_button)
+        self.geo_credit = Gtk.LinkButton.new_with_label("https://db-ip.com/", "IP geolocation by DB-IP")
+        self.geo_credit.set_visible(False)
+        foot.append(self.geo_credit)
+        wrapper.append(foot)
+        self.update_origin_caption()
         self.views.add_named(wrapper, "Map")
+
+    def update_origin_caption(self):
+        if self.pick_origin.get_active():
+            caption = "Click the map to place your origin."
+        elif self.map_origin is None:
+            caption = "Set an origin to show links to destinations."
+        else:
+            name = self.map_origin[2]
+            suffix = " · system time zone" if self.map_origin == self.default_origin else ""
+            caption = f"{name}{suffix} · Geographic links to approximate destinations"
+        self.origin_caption.set_text(caption)
+        self.default_origin_button.set_visible(self.default_origin is not None
+                                               and self.map_origin != self.default_origin)
+
+    def origin_mode_changed(self, toggle):
+        self.map.set_cursor_from_name("crosshair" if toggle.get_active() else None)
+        self.update_origin_caption()
+
+    def map_transform(self, width, height):
+        scale = min(width / 360, height / 174) * .94 * self.map_zoom
+        return scale, width / 2 + self.map_shift[0], height / 2 + self.map_shift[1]
+
+    def place_origin(self, _gesture, _presses, x, y):
+        if not self.pick_origin.get_active():
+            return
+        scale, cx, cy = self.map_transform(self.map.get_width(), self.map.get_height())
+        if scale <= 0:
+            return
+        lat, lon = 1 + (cy - y) / scale, (x - cx) / scale
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            self.map_origin = (round(lat, 2), round(lon, 2), "Custom origin")
+            self.pick_origin.set_active(False)
+            self.map.queue_draw()
+            self.save_preferences()
+
+    def restore_map_origin(self, *_):
+        self.map_origin = self.default_origin
+        self.update_origin_caption()
+        self.map.queue_draw()
+        self.save_preferences()
 
     def filtered_view(self, name, placeholder, firewall):
         wrapper = box(True, 12)
@@ -589,6 +668,8 @@ class Dashboard(Gtk.Application):
         self.drag_anchor = self.map_shift
 
     def pan(self, _gesture, dx, dy):
+        if self.pick_origin.get_active():
+            return
         self.map_shift = (self.drag_anchor[0] + dx, self.drag_anchor[1] + dy)
         self.map.queue_draw()
 
@@ -633,6 +714,7 @@ class Dashboard(Gtk.Application):
         if self.pending or self.action_pending:
             return True
         self.pending = True
+        self.last_poll = time.monotonic()
         filters = self.filters()
         period, app, tab, mode, offset, live, anchor, activity = filters
         wait = self.executor.submit(self.call, "snapshot", range=period, app=app,
@@ -640,6 +722,13 @@ class Dashboard(Gtk.Application):
                                     offset=offset, at=anchor, live=live, system=tab, summary=True,
                                     **activity)
         wait.add_done_callback(lambda future: GLib.idle_add(self.received, future, filters))
+        return True
+
+    def poll(self):
+        live_graph = self.tab == "Overview" and self.mode == "Timeline" and self.history_at is None
+        cadence = .75 if live_graph and self.interval == "5 min" else 2.
+        if time.monotonic() - self.last_poll >= cadence:
+            self.refresh()
         return True
 
     def filters(self):
@@ -658,6 +747,9 @@ class Dashboard(Gtk.Application):
             self.data = future.result()
             self.last_data_filters = filters
             self.error = None
+            wall, monotonic = time.time(), time.monotonic()
+            if self.live_clock is None or abs(self.live_clock.end_at(monotonic) - wall) > 5:
+                self.live_clock = LiveClock(wall, monotonic)
         except (OSError, ValueError) as error:
             self.error = f"Service unavailable · {error}"
             self.data = None
@@ -708,6 +800,7 @@ class Dashboard(Gtk.Application):
         return self.data
 
     def render(self):
+        self.sync_graph_motion()
         if self.data is None:
             self.set_connection("Offline" if self.error else "Connecting", False)
             self.status.set_text(self.error or "Connecting to the local service…")
@@ -779,13 +872,14 @@ class Dashboard(Gtk.Application):
                                            if self.app_filter else rows, detail)
                 elif self.mode == "Map":
                     if not detail.get("geo"):
-                        summary = "Add an offline GeoIP City database to locate public destinations."
+                        summary = "Offline IP location data unavailable."
                     elif not detail.get("points"):
                         summary = "No geolocated destinations for this selection."
                     else:
                         count = len(detail["points"])
                         summary = f"{count} approximate location" + ("s" if count != 1 else "")
                     self.map_caption.set_text(summary)
+                    self.geo_credit.set_visible(detail.get("geo_source") == "db-ip")
                     self.map.queue_draw()
             elif self.tab == "Applications":
                 self.apps.update(self.sorted_apps(matching))
@@ -917,11 +1011,10 @@ class Dashboard(Gtk.Application):
     def draw_map(self, area, cr, width, height):
         cr.set_source_rgb(*((.88, .93, .99) if self.light else (.075, .12, .20)))
         cr.paint()
-        scale = min(width / 360, height / 174) * .94 * self.map_zoom
-        shift_x, shift_y = self.map_shift
+        scale, cx, cy = self.map_transform(width, height)
 
         def project(lat, lon):
-            return width / 2 + shift_x + lon * scale, height / 2 + shift_y - (lat - 1) * scale
+            return cx + lon * scale, cy - (lat - 1) * scale
 
         cr.set_line_width(1)
         cr.set_source_rgba(.46, .59, .78, .22)
@@ -942,6 +1035,26 @@ class Dashboard(Gtk.Application):
 
         points = (self.view_snapshot().get("details") or {}).get("points", [])
         biggest = max((p["rx"] + p["tx"] for p in points), default=1)
+        if self.map_origin is not None:
+            origin = self.map_origin[:2]
+            for point in points:
+                weight = math.sqrt((point["rx"] + point["tx"]) / biggest)
+                cr.set_source_rgba(*((.18, .40, .64) if self.light else (.48, .70, .99)),
+                                   .32 + .34 * weight)
+                cr.set_line_width(1.1 + .9 * weight)
+                for segment in route_segments(origin, (point["lat"], point["lon"])):
+                    cr.move_to(*project(*segment[0]))
+                    for coordinate in segment[1:]:
+                        cr.line_to(*project(*coordinate))
+                    cr.stroke()
+            x, y = project(*origin)
+            cr.new_sub_path()
+            cr.arc(x, y, 5, 0, 2 * math.pi)
+            cr.set_source_rgb(*((.14, .32, .59) if self.light else (.69, .83, 1)))
+            cr.fill_preserve()
+            cr.set_source_rgb(*((.98, .99, 1) if self.light else (.09, .12, .20)))
+            cr.set_line_width(1.5)
+            cr.stroke()
         cr.set_font_size(11)
         labeled = []
         for point in points:
@@ -966,7 +1079,8 @@ class Dashboard(Gtk.Application):
         if not points or width <= 0 or not 72 <= x <= 72 + width:
             area.set_tooltip_text(None)
             return
-        time_at_pointer = data["start"] + (data["now"] - data["start"]) * (x - 72) / width
+        start, end = self.plot_window(data)
+        time_at_pointer = start + (end - start) * (x - 72) / width
         stamp, rx, tx, count = min(points, key=lambda point: abs(point[0] - time_at_pointer))
         if abs(stamp - time_at_pointer) > data["bucket"]:
             area.set_tooltip_text("No measurements at this time")
@@ -974,6 +1088,49 @@ class Dashboard(Gtk.Application):
         timestamp = datetime.fromtimestamp(stamp).strftime("%b %d, %H:%M:%S")
         seconds = max(.05, count)
         area.set_tooltip_text(f"{timestamp} · ↓ {size(rx / seconds)}/s · ↑ {size(tx / seconds)}/s")
+
+    def animate_chart(self, data):
+        return (self.live_clock is not None and self.history_at is None and not data.get("historical")
+                and Gtk.Settings.get_default().get_property("gtk-enable-animations"))
+
+    def plot_window(self, data):
+        if self.animate_chart(data):
+            end = self.live_clock.end_at(time.monotonic())
+            return end - RANGES[self.interval][0], end
+        return data["start"], data["now"]
+
+    def sync_graph_motion(self):
+        data = self.view_snapshot()
+        moving = bool(data.get("graph") and self.chart.get_mapped() and self.animate_chart(data))
+        if moving and self.chart_tick is None:
+            self.chart_tick = self.chart.add_tick_callback(self.tick_graph)
+        elif not moving and self.chart_tick is not None:
+            self.chart.remove_tick_callback(self.chart_tick)
+            self.chart_tick = None
+
+    def tick_graph(self, widget, _clock):
+        if self.animate_chart(self.view_snapshot()):
+            widget.queue_draw()
+            return True
+        self.chart_tick = None
+        return False
+
+    def prepare_curves(self, data):
+        points = data["graph"]
+        key = (self.interval, self.app_filter, self.history_at)
+        if self.curve_source is points and self.curve_key == key:
+            return
+        guard = []
+        if self.curve_key == key and self.history_at is None:
+            oldest = data["start"]
+            guard = [p for p in self.curve_points if oldest - data["bucket"] * 2 <= p[0] < oldest
+                     and p[0] < points[0][0]]
+        self.curve_key, self.curve_source = key, points
+        self.curve_points = guard + points
+        self.curves = {direction: traffic_curves(self.curve_points, data["bucket"], direction)
+                       for direction in (1, 2)}
+        self.curve_maximum = max(1, max(max(rx, tx) / max(.05, samples)
+                                      for _, rx, tx, samples in self.curve_points)) * 1.05
 
     def navigate_at(self, _, _press, x, _y):
         navigator = (self.data or {}).get("navigator", {})
@@ -1030,64 +1187,81 @@ class Dashboard(Gtk.Application):
             cr.move_to(left, height / 2)
             cr.show_text("No measurements in this range")
             return
-        bucket = data["bucket"]
-        maximum = max(1, max(max(rx, tx) / max(.05, samples)
-                             for _, rx, tx, samples in points))
+        self.prepare_curves(data)
+        maximum = self.curve_maximum
+        start, end = self.plot_window(data)
+        span = max(1, end - start)
+        ink = (.29, .36, .46) if self.light else (.62, .68, .74)
+        grid = (.81, .85, .92) if self.light else (.20, .25, .31)
         for i in range(5):
             y = bottom - (bottom - top) * i / 4
-            cr.set_source_rgb(*((.81, .85, .92) if self.light else (.20, .25, .31)))
+            cr.set_source_rgb(*grid)
             cr.move_to(left, y)
             cr.line_to(right, y)
             cr.stroke()
-            cr.set_source_rgb(*((.29, .36, .46) if self.light else (.62, .68, .74)))
+            cr.set_source_rgb(*ink)
             cr.move_to(0, y + 4)
             cr.show_text(size(maximum * i / 4) + "/s")
-        span = max(1, data["now"] - data["start"])
-        for i in range(4):
-            fraction = i / 3
-            x = left + (right - left) * fraction
-            stamp = datetime.fromtimestamp(data["start"] + span * fraction)
-            caption = stamp.strftime("%b %d" if span >= 86400 else "%H:%M")
-            cr.move_to(max(left, min(x - 13, right - 40)), height - 8)
-            cr.show_text(caption)
 
-        def paint(segment, color):
+        def x_pixel(stamp):
+            return left + (right - left) * (stamp - start) / span
+
+        def project(point):
+            stamp, rate = point
+            return x_pixel(stamp), bottom - (bottom - top) * rate / maximum
+
+        cr.save()
+        cr.rectangle(left, top, right - left, height - top)
+        cr.clip()
+        for tick in time_ticks(start, end):
+            x = x_pixel(tick)
+            cr.set_source_rgba(*grid, .38)
+            cr.move_to(x, top)
+            cr.line_to(x, bottom)
+            cr.stroke()
+            caption = datetime.fromtimestamp(tick).strftime("%b %d" if span >= 86400 else "%H:%M")
+            cr.set_source_rgb(*ink)
+            cr.move_to(x - cr.text_extents(caption).width / 2, height - 8)
+            cr.show_text(caption)
+        cr.restore()
+        cr.save()
+        cr.rectangle(left, top, right - left, bottom - top + 2)
+        cr.clip()
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+
+        def paint(origin, curves, color):
+            first = project(origin)
+            if not curves:
+                cr.new_path()
+                cr.arc(*first, 2, 0, 2 * math.pi)
+                cr.set_source_rgb(*color)
+                cr.fill()
+                return
+            cr.new_path()
+            cr.move_to(*first)
+            for incoming, outgoing, target in curves:
+                cr.curve_to(*project(incoming), *project(outgoing), *project(target))
+            outline = cr.copy_path()
+            cr.line_to(x_pixel(curves[-1][-1][0]), bottom)
+            cr.line_to(first[0], bottom)
+            cr.close_path()
             fill = cairo.LinearGradient(0, top, 0, bottom)
             fill.add_color_stop_rgba(0, *color, .58)
             fill.add_color_stop_rgba(1, *color, .12)
             cr.set_source(fill)
-            cr.move_to(segment[0][0], bottom)
-            for x, y in segment:
-                cr.line_to(x, y)
-            cr.line_to(segment[-1][0], bottom)
-            cr.close_path()
             cr.fill()
             cr.set_source_rgb(*color)
             cr.set_line_width(2)
-            if len(segment) == 1:
-                x, y = segment[0]
-                cr.arc(x, y, 2, 0, 2 * math.pi)
-                cr.fill()
-                return
-            cr.move_to(*segment[0])
-            for point in segment[1:]:
-                cr.line_to(*point)
+            cr.append_path(outline)
             cr.stroke()
 
         colors = ((2, (.37, .25, .72)), (1, (.05, .52, .45))) if self.light else (
             (2, (.64, .54, .99)), (1, (.32, .91, .72)))
         for index, color in colors:
-            segment, previous = [], None
-            for point in points:
-                if previous is not None and point[0] - previous > bucket:
-                    paint(segment, color)
-                    segment = []
-                previous = point[0]
-                x = left + (right - left) * (point[0] - data["start"]) / span
-                rate = point[index] / max(.05, point[3])
-                segment.append((x, bottom - (bottom - top) * rate / maximum))
-            if segment:
-                paint(segment, color)
+            for origin, curves in self.curves[index]:
+                paint(origin, curves, color)
+        cr.restore()
 
 
 def main():

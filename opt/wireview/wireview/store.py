@@ -208,12 +208,13 @@ class History:
         width = max(width, seconds)
         if not live:
             start -= start % 60
+        origin = start - start % width
         rows = self.db.execute(f"""
             SELECT (time - ?) / ? AS bucket, SUM(rx), SUM(tx), COUNT(*) * ?
             FROM {table}
             WHERE time BETWEEN ? AND ? AND app = ?
             GROUP BY bucket ORDER BY bucket
-        """, (start, width, seconds, start, end, app))
+        """, (origin, width, seconds, start, end, app))
         buckets = {bucket: [rx, tx, samples] for bucket, rx, tx, samples in rows}
         if live:
             duration_column = "links" if app == TOTAL else "apps"
@@ -221,10 +222,10 @@ class History:
                 SELECT (time - ?) / ?, SUM({duration_column})
                 FROM sample_coverage WHERE time BETWEEN ? AND ?
                 GROUP BY 1 HAVING SUM({duration_column}) > 0
-            """, (start, width, start, end))
+            """, (origin, width, start, end))
             for bucket, seconds in ticks:
                 buckets.setdefault(bucket, [0, 0, 0])[2] = seconds
-        return [[start + bucket * width, *buckets[bucket]] for bucket in sorted(buckets)]
+        return [[origin + bucket * width, *buckets[bucket]] for bucket in sorted(buckets)]
 
     def destinations(self, start, end, app=TOTAL, live=False, recent=False):
         table = "recent_destinations" if recent or live else "destinations"
