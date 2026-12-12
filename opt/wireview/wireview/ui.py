@@ -17,81 +17,11 @@ gi.require_foreign("cairo")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
 from .protocol import request
-from .service import RANGES, history_horizon
-from .store import RETENTION
-
-CSS = """
-window { background: #131923; color: #eef2f6; font-family: Sans; }
-headerbar.topbar { background: #1b2432; color: #eef2f6; border-bottom: 1px solid #354157;
-                   padding: 7px 12px; box-shadow: none; }
-.brand { color: #81e8bd; font-size: 18px; font-weight: 800; letter-spacing: -.6px; }
-.muted { color: #9eacbc; }
-.heading { font-size: 23px; font-weight: 800; letter-spacing: -.6px; }
-.subtitle { color: #9eacbc; font-size: 13px; }
-.content { padding: 12px 18px; }
-.card { background: #1b2432; border: 1px solid #354157; border-radius: 12px; padding: 12px; }
-.traffic-toolbar { padding: 3px 0 8px; border-bottom: 1px solid #354157; }
-.mode-switch { background: #131923; border-radius: 9px; padding: 3px; }
-.traffic-footer { background: #1b2432; border-top: 1px solid #354157; padding: 12px 20px; }
-.total { font-size: 22px; font-weight: 800; }
-.direction-value { font-size: 17px; font-weight: 750; }
-.summary-network { padding-left: 16px; border-left: 1px solid #354157; }
-.summary-network progressbar trough { min-height: 5px; background: #303d50; }
-.summary-network progressbar progress { min-height: 5px; background: #8e98e9; }
-.metric { font-size: 24px; font-weight: 750; }
-.section { font-size: 17px; font-weight: 700; }
-.status { color: #f4bf79; }
-.download { color: #81e8bd; font-weight: 650; }
-.upload { color: #a7b4ff; font-weight: 650; }
-row { background: transparent; border-bottom: 1px solid #293442; }
-list { background: transparent; }
-.table-row { padding: 7px 8px; }
-.breakdown { padding-right: 6px; }
-.chip { font-size: 12px; color: #aebad0; }
-.accent { color: #b2a4ff; }
-button { border-radius: 8px; min-height: 28px; }
-.traffic-footer scale slider { background: #a9bfd8; border-color: #69849f; }
-.traffic-footer scale trough { background: #30415a; }
-button.nav, button.mode { background: transparent; color: #b6c4d3; border: 0; box-shadow: none;
-                         padding: 5px 9px; font-weight: 600; }
-button.nav:checked { background: #254248; color: #a0f2da; }
-button.mode:checked { background: #2c3850; color: #d9dfff; }
-button.nav:hover, button.mode:hover { background: #303b4f; }
-button.suggested-action { background: #78ddb0; color: #12271f; }
-button.destructive-action { color: #ffabab; }
-"""
-
-LIGHT_CSS = """
-window { background: #f5f5f0; color: #1b283a; }
-headerbar.topbar, .traffic-footer { background: #fffefa; border-color: #c9d2dc; color: #1b283a; }
-.traffic-toolbar, .summary-network { border-color: #d4ddeb; }
-.mode-switch { background: #ecedf2; }
-.summary-network progressbar trough { background: #e2e7ef; }
-.summary-network progressbar progress { background: #6659a6; }
-.brand, .download { color: #006858; }
-.muted, .subtitle, .chip { color: #4d6078; }
-.upload, .accent { color: #5744a3; }
-.card { background: #fff; border-color: #d4ddeb; }
-list, list row, list row image, popover contents { color: #1b283a; }
-popover contents { background: #fffefa; border-color: #c9d2dc; }
-entry, searchentry, spinbutton {
-    background: #fffefa; color: #1b283a; border-color: #aebdce; box-shadow: none;
-}
-button { background: #f5f6f8; color: #263956; border-color: #b6c4d3; box-shadow: none; }
-button:hover { background: #e9edf3; }
-button:checked { background: #dfe8f2; color: #263956; }
-button.nav, button.mode { color: #35465c; }
-button.nav:hover, button.mode:hover { background: #e2e7ef; }
-button.nav:checked { background: #d4e8e4; color: #145054; }
-button.mode:checked { background: #dadff1; color: #303c70; }
-button.destructive-action { background: #f8e9e5; color: #8d3225; border-color: #dfa796; }
-button.destructive-action:hover { background: #f3d8d0; }
-button.suggested-action { background: #d4e9df; color: #174d3b; border-color: #9ecbb9; }
-.traffic-footer scale slider { background: #fff; border-color: #667c9a; }
-.traffic-footer scale trough { background: #c9d5e4; }
-.status { color: #8d3225; }
-row { border-color: #d4ddeb; }
-"""
+from .ranges import RANGES, history_horizon
+from .demo import Demo
+from .app_list import AppTable
+from .formatting import size
+from .styles import CSS, LIGHT_CSS
 
 SECTIONS = (
     ("Overview", "Traffic", "utilities-system-monitor-symbolic"),
@@ -106,13 +36,6 @@ TRAFFIC_MODES = (
     ("Breakdown", "Breakdown", "view-list-symbolic"),
     ("Map", "Map", "web-browser-symbolic"),
 )
-
-
-def size(number):
-    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
-        if abs(number) < 1000 or unit == "PB":
-            return f"{number:.0f} {unit}" if unit == "B" else f"{number:.1f} {unit}"
-        number /= 1000
 
 
 def box(vertical=False, spacing=0):
@@ -158,89 +81,6 @@ def list_area():
     return view, scroll
 
 
-class Demo:
-    def __init__(self):
-        self.limit, self.reset = 30 * 10**9, 1
-        self.blocks = set()
-
-    def __call__(self, operation, **data):
-        if operation == "block":
-            if data["blocked"]:
-                self.blocks.add(data["app"])
-            else:
-                self.blocks.discard(data["app"])
-            return {}
-        if operation == "budget":
-            self.limit, self.reset = data["limit"], data["reset"]
-            return {}
-        span, bucket = RANGES[data["range"]]
-        now = int(time.time()) - min(data.get("offset", 0), RETENTION - span)
-        start = now - span
-        graph = []
-        names = ["Firefox", "Steam", "Ubuntu Software", "Discord", "System services"]
-        for i in range(span // bucket + 1):
-            shape = 0.12 + abs(math.sin(i * .14)) * .47 + abs(math.sin(i * .39)) * .12
-            burst = math.exp(-((i % 101 - 58) / 15) ** 2) * .50
-            scale = .4 if data["app"] else 1
-            graph.append([start + i * bucket, int((shape + burst) * 950000 * bucket * scale),
-                          int((shape / 2 + burst / 3) * 720000 * bucket * scale), bucket])
-        apps = [{"id": name, "name": name, "path": f"/demo/{name.lower().replace(' ', '-')}",
-                 "rx": 64_500_000 // (i + 1), "tx": 6_310_000 // (i + 1)}
-                for i, name in enumerate(names)]
-        example_destinations = [
-            ("104.16.133.229", "HTTPS", "United States", 37.77, -122.42, 45_500_000, 6_000_000),
-            ("203.0.113.25", "QUIC / HTTPS", "Singapore", 1.35, 103.82, 21_000_000, 2_100_000),
-            ("198.51.100.43", "HTTPS", "Germany", 50.11, 8.68, 11_000_000, 990_000),
-            ("192.168.1.18", "SMB", "Local network", None, None, 7_100_000, 1_300_000),
-            ("192.168.1.1", "DNS", "Local network", None, None, 450_000, 55_000),
-        ]
-        if data["app"]:
-            example_destinations = example_destinations[:2]
-        scopes = {}
-        for _, _, _, lat, _, rx, tx in example_destinations:
-            amounts = scopes.setdefault("Local" if lat is None else "Internet", [0, 0])
-            amounts[0] += rx
-            amounts[1] += tx
-        if data.get("live"):
-            example_destinations = example_destinations[:2]
-        details = {key: [] for key in ("hosts", "types", "countries", "scopes", "points")}
-        for address, protocol, country, lat, lon, rx, tx in example_destinations:
-            for key, name in (("hosts", address), ("types", protocol), ("countries", country),
-                              ("scopes", "Local" if lat is None else "Internet")):
-                row = next((r for r in details[key] if r["name"] == name), None)
-                if row:
-                    row["rx"] += rx
-                    row["tx"] += tx
-                else:
-                    details[key].append({"name": name, "rx": rx, "tx": tx})
-            if lat is not None:
-                details["points"].append({"name": country, "lat": lat, "lon": lon, "rx": rx, "tx": tx})
-        details["geo"] = True
-        navigator_end = now + min(data.get("offset", 0), RETENTION - span)
-        navigator_start = navigator_end - history_horizon(span) - span
-        step = max(1, (navigator_end - navigator_start) // 120)
-        navigator = {"start": navigator_start, "end": navigator_end, "bucket": step,
-                     "graph": [[stamp, int((.15 + abs(math.sin(i * .20))) * 750000 * step),
-                                int((.10 + abs(math.cos(i * .31))) * 230000 * step), step]
-                               for i, stamp in enumerate(range(navigator_start, navigator_end + 1, step))]}
-        return {"now": now, "start": start, "bucket": bucket, "graph": graph,
-                "apps": apps, "alerts": [{"time": now - 240, "kind": "app",
-                                          "title": "New network application", "body": "Firefox"}],
-                "budget": {"limit": self.limit, "reset": self.reset, "used": 7800000000},
-                "status": {"capture": True, "filter": True, "warning": None, "links": ["Demo"]},
-                "saved": sorted(self.blocks), "active": sorted(self.blocks), "details": details,
-                "scopes": scopes, "navigator": navigator,
-                "neighbors": {"available": True, "rows": [
-                    {"address": "192.168.1.1", "link": "wlo1", "mac": "02:00:00:00:01:01",
-                     "state": "REACHABLE"},
-                    {"address": "192.168.1.18", "link": "wlo1", "mac": "02:00:00:00:01:18",
-                     "state": "STALE"},
-                ]},
-                "resources": {"cpu": 17.5, "memory": [5_650_000_000, 16_000_000_000],
-                              "disk": [140_000_000_000, 512_000_000_000],
-                              "temperatures": [{"name": "CPU package", "celsius": 46.0}]}}
-
-
 class Dashboard(Gtk.Application):
     def __init__(self, demo):
         super().__init__(application_id="io.wireview.DesktopDemo" if demo else "io.wireview.Desktop")
@@ -248,7 +88,10 @@ class Dashboard(Gtk.Application):
         self.demo = demo
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.data = None
-        self.interval = "5 min"
+        self.preferences_path = Path(GLib.get_user_config_dir()) / "wireview" / "desktop.json"
+        preferences = self.load_preferences()
+        saved_interval = preferences.get("range")
+        self.interval = saved_interval if isinstance(saved_interval, str) and saved_interval in RANGES else "5 min"
         self.app_filter = ""
         self.tab = "Overview"
         self.mode = "Timeline"
@@ -256,13 +99,39 @@ class Dashboard(Gtk.Application):
         self.land = self.load_land()
         self.map_zoom = 1.
         self.map_shift = (0., 0.)
-        self.light = False
+        self.light = preferences.get("light") is True
         self.offset = 0
+        self.history_origin = None
+        self.history_at = None
+        self.activity_kind = ""
+        self.activity_before = None
+        self.app_options = {}
+        self.last_data_filters = None
+        self.status_message = None
         self.search_queries = {}
         self.error = None
         self.pending = False
         self.action_pending = False
         self.row_signature = None
+
+    def load_preferences(self):
+        if self.demo:
+            return {}
+        try:
+            saved = json.loads(self.preferences_path.read_text())
+            return saved if isinstance(saved, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_preferences(self):
+        if self.demo:
+            return
+        try:
+            self.preferences_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            GLib.file_set_contents(str(self.preferences_path),
+                                   json.dumps({"light": self.light, "range": self.interval}).encode())
+        except (OSError, GLib.Error):
+            pass
 
     def do_activate(self):
         if (existing := self.get_active_window()) is not None:
@@ -272,8 +141,8 @@ class Dashboard(Gtk.Application):
         self.window.set_icon_name("io.wireview.Desktop")
         self.window.set_default_size(1120, 740)
         self.provider = Gtk.CssProvider()
-        self.provider.load_from_data(CSS.encode())
-        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+        self.provider.load_from_data((CSS + (LIGHT_CSS if self.light else "")).encode())
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", not self.light)
         Gtk.StyleContext.add_provider_for_display(self.window.get_display(), self.provider,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         root = box(True)
@@ -295,9 +164,14 @@ class Dashboard(Gtk.Application):
         root.append(self.content)
         self.title = label(self.tab, "heading")
         self.content.append(self.title)
+        status_line = box(False, 10)
+        self.connection_badge = label("Connecting", "connection")
+        status_line.append(self.connection_badge)
         self.status = label("", "subtitle")
         self.status.set_wrap(True)
-        self.content.append(self.status)
+        self.status.set_hexpand(True)
+        status_line.append(self.status)
+        self.content.append(status_line)
         self.stack = Gtk.Stack(vexpand=True)
         self.content.append(self.stack)
         self.nav_buttons = {}
@@ -312,8 +186,9 @@ class Dashboard(Gtk.Application):
             toggle.connect("toggled", self.switch, name)
             nav.append(toggle)
             self.nav_buttons[name] = toggle
-        toggler = Gtk.ToggleButton(icon_name="weather-clear-symbolic")
-        toggler.set_tooltip_text("Use light theme")
+        toggler = Gtk.ToggleButton(icon_name="weather-clear-night-symbolic" if self.light
+                                   else "weather-clear-symbolic", active=self.light)
+        toggler.set_tooltip_text("Use dark theme" if self.light else "Use light theme")
         toggler.connect("toggled", self.change_theme)
         topbar.pack_end(toggler)
 
@@ -341,6 +216,7 @@ class Dashboard(Gtk.Application):
             toggle.connect("toggled", self.select_mode, name)
         bar.set_center_widget(modes)
         dropdown = Gtk.DropDown.new_from_strings(list(RANGES))
+        dropdown.set_selected(list(RANGES).index(self.interval))
         dropdown.connect("notify::selected", self.select_range)
         bar.set_end_widget(dropdown)
         chart_card.append(bar)
@@ -359,8 +235,8 @@ class Dashboard(Gtk.Application):
         chart_card.append(self.views)
         overview.append(chart_card)
 
-        self.apps = self.filtered_view("Applications", "Search applications")
-        self.firewall = self.filtered_view("Firewall", "Search firewall rules")
+        self.apps = self.filtered_view("Applications", "Search applications", False)
+        self.firewall = self.filtered_view("Firewall", "Search firewall rules", True)
 
         alerts = box(True, 14)
         self.stack.add_named(alerts, "Activity")
@@ -384,9 +260,24 @@ class Dashboard(Gtk.Application):
         alerts.append(budget)
         activity_search = Gtk.SearchEntry(placeholder_text="Search application, limit, or firewall events")
         activity_search.connect("search-changed", self.search_changed, "Activity")
-        alerts.append(activity_search)
+        activity_search.set_hexpand(True)
+        events_bar = box(False, 10)
+        events_bar.append(activity_search)
+        activity_selector = Gtk.DropDown.new_from_strings(["All events", "New apps", "Usage limits",
+                                                          "Firewall"])
+        activity_selector.connect("notify::selected", self.select_activity)
+        events_bar.append(activity_selector)
+        alerts.append(events_bar)
         self.alerts, scroll = list_area()
+        self.alerts.add_css_class("data-table")
         alerts.append(scroll)
+        pager = box(False, 8)
+        pager.set_halign(Gtk.Align.END)
+        self.latest_events = button("Latest", lambda *_: self.page_activity(None))
+        self.older_events = button("Older", self.older_activity)
+        pager.append(self.latest_events)
+        pager.append(self.older_events)
+        alerts.append(pager)
         self.last_budget = None
         devices = box(True, 12)
         devices.append(label("Devices observed on this computer’s network links", "subtitle"))
@@ -579,20 +470,68 @@ class Dashboard(Gtk.Application):
         wrapper.append(self.map)
         self.views.add_named(wrapper, "Map")
 
-    def filtered_view(self, name, placeholder):
+    def filtered_view(self, name, placeholder, firewall):
         wrapper = box(True, 12)
         search = Gtk.SearchEntry(placeholder_text=placeholder)
         search.connect("search-changed", self.search_changed, name)
-        wrapper.append(search)
-        rows, scroll = list_area()
+        search.set_hexpand(True)
+        toolbar = box(False, 10)
+        toolbar.append(search)
+        sort = Gtk.DropDown.new_from_strings(["Most traffic", "Download", "Upload", "Name"])
+        sort.connect("notify::selected", lambda *_: self.view_option_changed())
+        toolbar.append(sort)
+        select = Gtk.ToggleButton(label="Blocked only" if firewall else "With traffic")
+        select.connect("toggled", lambda *_: self.view_option_changed())
+        toolbar.append(select)
+        self.app_options[name] = sort, select
+        wrapper.append(toolbar)
+        table = AppTable(self.block if firewall else self.inspect, firewall)
+        header = box(False, 14)
+        header.add_css_class("table-heading")
+        app = label("Application", "muted")
+        app.set_hexpand(True)
+        header.append(app)
+        for title in ("Downloaded", "Uploaded"):
+            amount = label(title, "muted")
+            amount.set_width_chars(11)
+            amount.set_xalign(1)
+            header.append(amount)
+        if firewall:
+            state = label("Rule", "muted")
+            state.set_width_chars(15)
+            header.append(state)
+        spacer = Gtk.Box()
+        spacer.set_size_request(99, -1)
+        header.append(spacer)
+        wrapper.append(header)
+        scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.set_child(table.widget)
         wrapper.append(scroll)
         self.stack.add_named(wrapper, name)
-        return rows
+        return table
 
     def search_changed(self, entry, view):
         self.search_queries[view] = entry.get_text().strip().casefold()
+        if view == "Activity":
+            self.page_activity(None)
+            return
+        self.view_option_changed()
+
+    def view_option_changed(self):
         self.row_signature = None
         self.render()
+
+    def select_activity(self, selector, _):
+        self.activity_kind = ("", "app", "limit", "firewall")[selector.get_selected()]
+        self.page_activity(None)
+
+    def page_activity(self, before):
+        self.activity_before = before
+        self.refresh()
+
+    def older_activity(self, *_):
+        if (before := (self.data or {}).get("activity_next")) is not None:
+            self.page_activity(before)
 
     def change_theme(self, toggle):
         self.light = toggle.get_active()
@@ -603,6 +542,7 @@ class Dashboard(Gtk.Application):
         self.chart.queue_draw()
         self.map.queue_draw()
         self.navigator.queue_draw()
+        self.save_preferences()
 
     def select_mode(self, toggle, name):
         if not toggle.get_active():
@@ -622,12 +562,19 @@ class Dashboard(Gtk.Application):
         fraction = slider.get_value() / 1000
         horizon = history_horizon(RANGES[self.interval][0])
         self.offset = int(horizon * fraction)
+        if self.offset:
+            if self.history_origin is None:
+                self.history_origin = int(time.time())
+            self.history_at = self.history_origin - self.offset
+        else:
+            self.history_origin = self.history_at = None
         slider.set_sensitive(bool(horizon))
         if self.offset and self.live_map:
             self.live_toggle.set_active(False)
-        self.history_label.set_text("Live" if not self.offset else
-                                    datetime.fromtimestamp(time.time() - self.offset).strftime("%b %d, %H:%M"))
+        self.history_label.set_text("Live" if self.history_at is None else
+                                    datetime.fromtimestamp(self.history_at).strftime("%b %d, %H:%M"))
         self.navigator.queue_draw()
+        self.render()
         self.refresh()
 
     def zoom_map(self, factor):
@@ -667,16 +614,19 @@ class Dashboard(Gtk.Application):
     def select_range(self, dropdown, _):
         self.interval = list(RANGES)[dropdown.get_selected()]
         self.scrub(self.history_position)
+        self.save_preferences()
 
     def clear(self, *_):
         self.app_filter = ""
         self.filter_popover.popdown()
+        self.render()
         self.refresh()
 
     def inspect(self, _, app):
         self.app_filter = app
         self.filter_popover.popdown()
         self.nav_buttons["Overview"].set_active(True)
+        self.render()
         self.refresh()
 
     def refresh(self):
@@ -684,15 +634,20 @@ class Dashboard(Gtk.Application):
             return True
         self.pending = True
         filters = self.filters()
-        period, app, tab, mode, offset, live = filters
+        period, app, tab, mode, offset, live, anchor, activity = filters
         wait = self.executor.submit(self.call, "snapshot", range=period, app=app,
                                     details=tab == "Overview" and mode != "Timeline",
-                                    offset=offset, live=live, system=tab, summary=True)
+                                    offset=offset, at=anchor, live=live, system=tab, summary=True,
+                                    **activity)
         wait.add_done_callback(lambda future: GLib.idle_add(self.received, future, filters))
         return True
 
     def filters(self):
-        return (self.interval, self.app_filter, self.tab, self.mode, self.offset, self.live_map)
+        activity = ({"activity_kind": self.activity_kind,
+                     "activity_search": self.search_queries.get("Activity", ""),
+                     "activity_before": self.activity_before} if self.tab == "Activity" else {})
+        return (self.interval, self.app_filter, self.tab, self.mode, self.offset, self.live_map,
+                self.history_at, activity)
 
     def received(self, future, filters):
         self.pending = False
@@ -701,6 +656,7 @@ class Dashboard(Gtk.Application):
             return False
         try:
             self.data = future.result()
+            self.last_data_filters = filters
             self.error = None
         except (OSError, ValueError) as error:
             self.error = f"Service unavailable · {error}"
@@ -713,6 +669,9 @@ class Dashboard(Gtk.Application):
             return
         self.action_pending = True
         self.status.set_text("Saving…")
+        self.save_button.set_sensitive(False)
+        for row in self.firewall.rows.values():
+            row.action.set_sensitive(False)
         task = self.executor.submit(self.call, operation, **data)
         task.add_done_callback(lambda future: GLib.idle_add(self.changed, future))
 
@@ -720,35 +679,60 @@ class Dashboard(Gtk.Application):
         self.action_pending = False
         try:
             future.result()
+            self.status_message = (time.monotonic() + 4, "Saved")
         except (OSError, ValueError) as exc:
             dialog = Gtk.MessageDialog(transient_for=self.window, modal=True,
                                        buttons=Gtk.ButtonsType.CLOSE, text=str(exc))
             dialog.connect("response", lambda window, _: window.destroy())
             dialog.present()
+        self.row_signature = None
         self.refresh()
         return False
 
     def save_budget(self, *_):
+        self.limit.update()
+        self.reset.update()
         self.mutate("budget", limit=round(self.limit.get_value() * 10**9),
                     reset=self.reset.get_value_as_int())
 
     def block(self, _, app, blocked):
         self.mutate("block", app=app, blocked=blocked)
 
+    def view_snapshot(self):
+        current = self.filters()
+        if self.data is None or self.last_data_filters is None:
+            return {}
+        measurement = (0, 1, 4, 6)
+        if any(current[i] != self.last_data_filters[i] for i in measurement):
+            return {}
+        return self.data
+
     def render(self):
         if self.data is None:
+            self.set_connection("Offline" if self.error else "Connecting", False)
             self.status.set_text(self.error or "Connecting to the local service…")
             self.update_footer({}, "")
             self.save_button.set_sensitive(False)
-            for view in (self.apps, self.firewall, self.alerts):
+            self.older_events.set_sensitive(False)
+            self.latest_events.set_sensitive(False)
+            for table in (self.apps, self.firewall):
+                table.update([], empty="Waiting for the Wireview service")
+            for view in (self.alerts, self.devices, self.temperatures):
                 child_list(view)
+            for value in (self.cpu, self.memory, self.disk):
+                value.set_text("—")
+            self.map_caption.set_text("Waiting for the Wireview service")
             self.row_signature = None
             self.chart.queue_draw()
             self.map.queue_draw()
             return
         data = self.data
         status = data["status"]
-        messages = ["Demo · sample traffic and simulated controls"] if self.demo else []
+        healthy = bool(status["capture"] and status["filter"] and status["links"]
+                       and not (status.get("warning") or status.get("peer_warning")))
+        self.set_connection("Demo" if self.demo else ("Live" if healthy else "Limited coverage"),
+                            healthy)
+        messages = ["Sample traffic and simulated controls"] if self.demo else []
         if status["links"] and not self.demo:
             messages.append("Network links: " + ", ".join(status["links"]))
         if not status["links"]:
@@ -756,9 +740,11 @@ class Dashboard(Gtk.Application):
         for name in ("warning", "filter_warning", "peer_warning"):
             if status.get(name) and status[name] not in messages:
                 messages.append(status[name])
+        if self.status_message and self.status_message[0] > time.monotonic():
+            messages.append(self.status_message[1])
         self.status.set_text("  ·  ".join(messages))
         budget = data["budget"]
-        self.save_button.set_sensitive(True)
+        self.save_button.set_sensitive(not self.action_pending)
         values = budget["limit"], budget["reset"]
         if values != self.last_budget:
             self.limit.set_value(values[0] / 10**9)
@@ -770,11 +756,11 @@ class Dashboard(Gtk.Application):
         self.usage_label.set_text(description)
         rows = data["apps"]
         selected = next((a["name"] for a in rows if a["id"] == self.app_filter), self.app_filter)
-        self.update_footer(data, selected)
+        self.update_footer(self.view_snapshot(), selected)
         self.filter_label.set_text(selected if selected else "Filter")
         self.filter_button.set_tooltip_text(f"Filter: {selected}" if selected
                                             else "Choose which application to show")
-        captions = {"Timeline": "Computer-wide link totals",
+        captions = {"Timeline": "Application socket traffic" if selected else "Computer-wide link totals",
                     "Breakdown": "Socket traffic by application and destination",
                     "Map": "Public destination locations"}
         caption = captions[self.mode]
@@ -784,7 +770,7 @@ class Dashboard(Gtk.Application):
         detail = data.get("details") or {}
         signature = (self.tab, self.mode, self.app_filter, rows, data["saved"], data["active"],
                      status["filter"], data["alerts"], detail, data.get("neighbors"),
-                     data.get("resources"), query)
+                     data.get("resources"), query, data.get("activity_next"), self.action_pending)
         if signature != self.row_signature:
             self.row_signature = signature
             if self.tab == "Overview":
@@ -802,9 +788,11 @@ class Dashboard(Gtk.Application):
                     self.map_caption.set_text(summary)
                     self.map.queue_draw()
             elif self.tab == "Applications":
-                self.app_rows(self.apps, matching)
+                self.apps.update(self.sorted_apps(matching))
             elif self.tab == "Firewall":
-                self.app_rows(self.firewall, [a for a in matching if a["path"]], firewall=True)
+                self.firewall.update(self.sorted_apps(matching, data["saved"], True),
+                                     saved=data["saved"], active=data["active"],
+                                     available=status["filter"], pending=self.action_pending)
             elif self.tab == "Activity":
                 child_list(self.alerts)
                 events = [a for a in data["alerts"]
@@ -813,12 +801,16 @@ class Dashboard(Gtk.Application):
                     self.alerts.append(label("No matching events", "muted"))
                 for event in events:
                     row = box(True, 4)
-                    row.set_margin_top(10)
-                    row.set_margin_bottom(10)
-                    row.append(label(event["title"]))
+                    row.add_css_class("app-row")
+                    icon = {"firewall": "security-high-symbolic", "limit": "alarm-symbolic",
+                            "app": "view-app-grid-symbolic"}.get(event["kind"],
+                                                              "document-open-recent-symbolic")
+                    row.append(icon_label(event["title"], icon))
                     stamp = datetime.fromtimestamp(event["time"]).strftime("%b %d, %H:%M")
                     row.append(label(f'{event["body"]}  ·  {stamp}', "muted"))
                     self.alerts.append(row)
+                self.older_events.set_sensitive(data.get("activity_next") is not None)
+                self.latest_events.set_sensitive(self.activity_before is not None)
             elif self.tab == "Devices":
                 neighbors = data.get("neighbors", {})
                 child_list(self.devices)
@@ -851,6 +843,25 @@ class Dashboard(Gtk.Application):
                     self.temperatures.append(label("No readable temperature sensors", "muted"))
         self.chart.queue_draw()
 
+    def set_connection(self, title, healthy):
+        self.connection_badge.set_text(title)
+        if healthy:
+            self.connection_badge.add_css_class("online")
+        else:
+            self.connection_badge.remove_css_class("online")
+
+    def sorted_apps(self, rows, saved=(), firewall=False):
+        sort, select = self.app_options["Firewall" if firewall else "Applications"]
+        if firewall:
+            rows = [row for row in rows if row["path"]
+                    and (not select.get_active() or row["id"] in saved)]
+        elif select.get_active():
+            rows = [row for row in rows if row["rx"] or row["tx"]]
+        keys = (lambda row: -row["rx"] - row["tx"], lambda row: -row["rx"],
+                lambda row: -row["tx"], lambda row: row["name"].casefold())
+        key = keys[sort.get_selected()]
+        return sorted(rows, key=lambda row: (key(row), row["name"].casefold(), row["id"]))
+
     def update_footer(self, data, selected):
         points = data.get("graph", [])
         subtotal_rx = sum(point[1] for point in points)
@@ -866,16 +877,13 @@ class Dashboard(Gtk.Application):
         status = data.get("status", {})
         self.month.set_text(f'{size(budget["used"])} this billing cycle'
                             if budget and status.get("links") else "Billing cycle unavailable")
-        newest = points[-1] if points else None
-        bucket = data.get("bucket", 1)
-        fresh = newest and data["now"] - newest[0] <= bucket * 2 and not self.offset
-        for index, widget in ((1, self.rx_rate), (2, self.tx_rate)):
-            widget.set_text(size(newest[index] / min(bucket, max(1, newest[3]))) + "/s"
-                            if fresh else "—")
+        rate = data.get("rate")
+        for index, widget in enumerate((self.rx_rate, self.tx_rate)):
+            widget.set_text(size(rate[index]) + "/s" if rate is not None else "—")
         scopes = data.get("scopes", {})
         totals = {scope: sum(values) for scope, values in scopes.items()}
         combined = sum(totals.values())
-        has_destinations = bool(totals) and bool(status.get("capture"))
+        has_destinations = bool(totals)
         for scope, (amount, progress) in self.scope_rows.items():
             observed = totals.get(scope, 0)
             amount.set_text(size(observed) if has_destinations else "—")
@@ -932,7 +940,7 @@ class Dashboard(Gtk.Application):
             cr.close_path()
             cr.fill()
 
-        points = ((self.data or {}).get("details") or {}).get("points", [])
+        points = (self.view_snapshot().get("details") or {}).get("points", [])
         biggest = max((p["rx"] + p["tx"] for p in points), default=1)
         cr.set_font_size(11)
         labeled = []
@@ -952,7 +960,7 @@ class Dashboard(Gtk.Application):
 
     def chart_motion(self, controller, x, _y):
         area = controller.get_widget()
-        data = self.data or {}
+        data = self.view_snapshot()
         points = data.get("graph", [])
         width = area.get_width() - 86
         if not points or width <= 0 or not 72 <= x <= 72 + width:
@@ -964,56 +972,8 @@ class Dashboard(Gtk.Application):
             area.set_tooltip_text("No measurements at this time")
             return
         timestamp = datetime.fromtimestamp(stamp).strftime("%b %d, %H:%M:%S")
-        seconds = min(data["bucket"], max(1, count))
+        seconds = max(.05, count)
         area.set_tooltip_text(f"{timestamp} · ↓ {size(rx / seconds)}/s · ↑ {size(tx / seconds)}/s")
-
-    def app_rows(self, view, rows, firewall=False):
-        child_list(view)
-        if not rows:
-            view.append(label("No applications in this range", "muted"))
-        for item in rows:
-            app = item["id"]
-            row = box(False, 12)
-            row.set_margin_top(7)
-            row.set_margin_bottom(7)
-            app_icon = Gtk.Image.new_from_icon_name("application-x-executable-symbolic")
-            app_icon.set_pixel_size(20)
-            row.append(app_icon)
-            names = box(True, 3)
-            names.set_hexpand(True)
-            names.append(label(item["name"]))
-            if firewall:
-                path = label(item["path"], "muted")
-                path.set_ellipsize(3)
-                names.append(path)
-            row.append(names)
-            row.append(label("↓ " + size(item["rx"]), "download"))
-            row.append(label("↑ " + size(item["tx"]), "upload"))
-            if firewall:
-                saved = app in self.data["saved"]
-                active = app in self.data["active"]
-                available = self.data["status"]["filter"]
-                if active:
-                    state = "Blocked"
-                elif saved:
-                    state = "Saved · unconfirmed"
-                else:
-                    state = "Allowed" if available else "Unavailable"
-                badge = icon_label(state, "changes-prevent-symbolic" if saved else "security-high-symbolic")
-                badge.add_css_class("status" if saved else "muted")
-                row.append(badge)
-                action = Gtk.Button(child=icon_label("Unblock" if saved else "Block",
-                                                     "changes-allow-symbolic" if saved else
-                                                     "changes-prevent-symbolic"))
-                if not saved:
-                    action.add_css_class("destructive-action")
-                action.connect("clicked", lambda widget, a=app, b=not saved: self.block(widget, a, b))
-                action.set_sensitive(self.data["status"]["filter"])
-                row.append(action)
-            else:
-                action = button("View", lambda w, a=app: self.inspect(w, a))
-                row.append(action)
-            view.append(row)
 
     def navigate_at(self, _, _press, x, _y):
         navigator = (self.data or {}).get("navigator", {})
@@ -1023,6 +983,7 @@ class Dashboard(Gtk.Application):
             return
         extent = navigator["end"] - navigator["start"]
         offset = max(0., min(horizon, (1 - x / width) * extent))
+        self.history_origin = navigator["end"]
         self.history_position.set_value(round(1000 * offset / horizon))
 
     def draw_navigator(self, _area, cr, width, height):
@@ -1047,7 +1008,8 @@ class Dashboard(Gtk.Application):
                     cr.fill()
                     bottom -= level
         span = RANGES[self.interval][0]
-        right = min(width, max(0, width * (extent - self.offset) / extent))
+        end_at = self.history_at if self.history_at is not None else end
+        right = min(width, max(0, width * (end_at - start) / extent))
         left = max(0, min(right - 4, right - width * span / extent))
         cr.set_source_rgba(.52, .58, .94, .25)
         cr.rectangle(left, 0, right - left, height)
@@ -1060,7 +1022,7 @@ class Dashboard(Gtk.Application):
         left, right, top, bottom = 72, width - 14, 18, height - 30
         if right <= left or bottom <= top:
             return
-        data = self.data or {}
+        data = self.view_snapshot()
         points = data.get("graph", [])
         cr.set_font_size(11)
         if not points:
@@ -1069,7 +1031,7 @@ class Dashboard(Gtk.Application):
             cr.show_text("No measurements in this range")
             return
         bucket = data["bucket"]
-        maximum = max(1, max(max(rx, tx) / min(bucket, max(1, samples))
+        maximum = max(1, max(max(rx, tx) / max(.05, samples)
                              for _, rx, tx, samples in points))
         for i in range(5):
             y = bottom - (bottom - top) * i / 4
@@ -1122,7 +1084,7 @@ class Dashboard(Gtk.Application):
                     segment = []
                 previous = point[0]
                 x = left + (right - left) * (point[0] - data["start"]) / span
-                rate = point[index] / min(bucket, max(1, point[3]))
+                rate = point[index] / max(.05, point[3])
                 segment.append((x, bottom - (bottom - top) * rate / maximum))
             if segment:
                 paint(segment, color)

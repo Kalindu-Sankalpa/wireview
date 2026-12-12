@@ -1,0 +1,99 @@
+"""Synthetic snapshots for previewing Wireview without its service."""
+import math
+import time
+
+from .ranges import RANGES, history_horizon
+
+
+class Demo:
+    def __init__(self):
+        self.limit, self.reset = 30 * 10**9, 1
+        self.blocks = set()
+
+    def __call__(self, operation, **data):
+        if operation == "block":
+            if data["blocked"]:
+                self.blocks.add(data["app"])
+            else:
+                self.blocks.discard(data["app"])
+            return {}
+        if operation == "budget":
+            self.limit, self.reset = data["limit"], data["reset"]
+            return {}
+        span, bucket = RANGES[data["range"]]
+        current = int(time.time())
+        anchor = data.get("at")
+        offset = min(data.get("offset", 0) if anchor is None else max(0, current - anchor),
+                     history_horizon(span))
+        now = current - offset
+        start = now - span
+        graph = []
+        names = ["Firefox", "Steam", "Ubuntu Software", "Discord", "System services"]
+        for i in range(span // bucket + 1):
+            shape = 0.12 + abs(math.sin(i * .14)) * .47 + abs(math.sin(i * .39)) * .12
+            burst = math.exp(-((i % 101 - 58) / 15) ** 2) * .50
+            scale = .4 if data["app"] else 1
+            graph.append([start + i * bucket, int((shape + burst) * 950000 * bucket * scale),
+                          int((shape / 2 + burst / 3) * 720000 * bucket * scale), bucket])
+        apps = [{"id": name, "name": name, "path": f"/demo/{name.lower().replace(' ', '-')}",
+                 "rx": 64_500_000 // (i + 1), "tx": 6_310_000 // (i + 1)}
+                for i, name in enumerate(names)]
+        example_destinations = [
+            ("104.16.133.229", "HTTPS", "United States", 37.77, -122.42, 45_500_000, 6_000_000),
+            ("203.0.113.25", "QUIC / HTTPS", "Singapore", 1.35, 103.82, 21_000_000, 2_100_000),
+            ("198.51.100.43", "HTTPS", "Germany", 50.11, 8.68, 11_000_000, 990_000),
+            ("192.168.1.18", "SMB", "Local network", None, None, 7_100_000, 1_300_000),
+            ("192.168.1.1", "DNS", "Local network", None, None, 450_000, 55_000),
+        ]
+        if data["app"]:
+            example_destinations = example_destinations[:2]
+        scopes = {}
+        for _, _, _, lat, _, rx, tx in example_destinations:
+            amounts = scopes.setdefault("Local" if lat is None else "Internet", [0, 0])
+            amounts[0] += rx
+            amounts[1] += tx
+        if data.get("live"):
+            example_destinations = example_destinations[:2]
+        details = {key: [] for key in ("hosts", "types", "countries", "scopes", "points")}
+        for address, protocol, country, lat, lon, rx, tx in example_destinations:
+            for key, name in (("hosts", address), ("types", protocol), ("countries", country),
+                              ("scopes", "Local" if lat is None else "Internet")):
+                row = next((r for r in details[key] if r["name"] == name), None)
+                if row:
+                    row["rx"] += rx
+                    row["tx"] += tx
+                else:
+                    details[key].append({"name": name, "rx": rx, "tx": tx})
+            if lat is not None:
+                details["points"].append({"name": country, "lat": lat, "lon": lon, "rx": rx, "tx": tx})
+        details["geo"] = True
+        navigator_end = current
+        navigator_start = navigator_end - history_horizon(span) - span
+        step = max(1, (navigator_end - navigator_start) // 120)
+        navigator = {"start": navigator_start, "end": navigator_end, "bucket": step,
+                     "graph": [[stamp, int((.15 + abs(math.sin(i * .20))) * 750000 * step),
+                                int((.10 + abs(math.cos(i * .31))) * 230000 * step), step]
+                               for i, stamp in enumerate(range(navigator_start, navigator_end + 1, step))]}
+        alerts = [{"id": 1, "time": current - 240, "kind": "app",
+                   "title": "New network application", "body": "Firefox"}]
+        kind = data.get("activity_kind")
+        query = data.get("activity_search", "")
+        alerts = [event for event in alerts if (not kind or event["kind"] == kind)
+                  and query in (event["title"] + " " + event["body"] + " " + event["kind"]).casefold()]
+        return {"now": now, "start": start, "bucket": bucket, "graph": graph,
+                "apps": apps, "alerts": alerts, "activity_next": None,
+                "historical": bool(offset),
+                "rate": None if offset else [graph[-1][1] / bucket, graph[-1][2] / bucket],
+                "budget": {"limit": self.limit, "reset": self.reset, "used": 7800000000},
+                "status": {"capture": True, "filter": True, "warning": None, "links": ["Demo"]},
+                "saved": sorted(self.blocks), "active": sorted(self.blocks), "details": details,
+                "scopes": scopes, "navigator": navigator,
+                "neighbors": {"available": True, "rows": [
+                    {"address": "192.168.1.1", "link": "wlo1", "mac": "02:00:00:00:01:01",
+                     "state": "REACHABLE"},
+                    {"address": "192.168.1.18", "link": "wlo1", "mac": "02:00:00:00:01:18",
+                     "state": "STALE"},
+                ]},
+                "resources": {"cpu": 17.5, "memory": [5_650_000_000, 16_000_000_000],
+                              "disk": [140_000_000_000, 512_000_000_000],
+                              "temperatures": [{"name": "CPU package", "celsius": 46.0}]}}

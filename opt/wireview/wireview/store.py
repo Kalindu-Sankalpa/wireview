@@ -3,8 +3,7 @@ from calendar import monthrange
 from datetime import datetime
 import sqlite3
 
-DAY = 24 * 60 * 60
-RETENTION = 90 * DAY
+from .ranges import RETENTION
 TOTAL = ""
 UNATTRIBUTED = "?"
 
@@ -26,6 +25,7 @@ class History:
     def __init__(self, path):
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("casefold", 1, str.casefold, deterministic=True)
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS traffic (
@@ -37,6 +37,17 @@ class History:
                 time INTEGER NOT NULL, app TEXT NOT NULL,
                 rx INTEGER NOT NULL, tx INTEGER NOT NULL,
                 PRIMARY KEY (time, app)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS traffic_app_time ON traffic(app, time);
+            CREATE INDEX IF NOT EXISTS recent_app_time ON recent(app, time);
+            CREATE TABLE IF NOT EXISTS sample_coverage (
+                time INTEGER PRIMARY KEY, links REAL NOT NULL, apps REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS recent_destinations (
+                time INTEGER NOT NULL, app TEXT NOT NULL, address TEXT NOT NULL,
+                port INTEGER NOT NULL, protocol INTEGER NOT NULL,
+                rx INTEGER NOT NULL, tx INTEGER NOT NULL,
+                PRIMARY KEY (time, app, address, port, protocol)
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS destinations (
                 time INTEGER NOT NULL, app TEXT NOT NULL, address TEXT NOT NULL,
@@ -66,9 +77,17 @@ class History:
             self.db.execute("DELETE FROM alerts WHERE time < ?", (cutoff,))
             self.db.execute("DELETE FROM destinations WHERE time < ?", (cutoff,))
 
-    def ingest(self, now, total, traffic, applications, *, link_ok, attributed, destinations=()):
+    def ingest(self, now, total, traffic, applications, *, link_ok, attributed,
+               destinations=(), elapsed=None):
         with self.db:
-            self.db.execute("DELETE FROM recent WHERE time < ?", (now - 360,))
+            for table in ("recent", "recent_destinations", "sample_coverage"):
+                self.db.execute(f"DELETE FROM {table} WHERE time < ?", (now - 360,))
+            if elapsed is not None:
+                self.db.execute("""
+                    INSERT INTO sample_coverage VALUES (?, ?, ?)
+                    ON CONFLICT(time) DO UPDATE SET links = links + excluded.links,
+                                                    apps = apps + excluded.apps
+                """, (now, elapsed if link_ok else 0, elapsed if attributed else 0))
             for app, (name, path) in applications.items():
                 added = self.db.execute(
                     "INSERT OR IGNORE INTO applications VALUES (?, ?, ?)", (app, name, path))
@@ -87,11 +106,17 @@ class History:
                         DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx,
                                       seen = MAX(seen, excluded.seen)
                 """, ((now - now % 60, *row, now) for row in destinations))
-            budget = self.budget(now)
-            if link_ok and budget["limit"] and budget["used"] >= budget["limit"]:
-                self.alert(now, "limit", "Monthly network limit reached",
-                           "Uploads and downloads reached your monthly allowance.",
-                           f'{budget["start"]}:{budget["limit"]}')
+                self.db.executemany("""
+                    INSERT INTO recent_destinations VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(time, app, address, port, protocol)
+                        DO UPDATE SET rx = rx + excluded.rx, tx = tx + excluded.tx
+                """, ((now, *row) for row in destinations))
+            if link_ok and self.db.execute("SELECT bytes FROM settings WHERE id = 1").fetchone()[0]:
+                budget = self.budget(now)
+                if budget["used"] >= budget["limit"]:
+                    self.alert(now, "limit", "Monthly network limit reached",
+                               "Uploads and downloads reached your monthly allowance.",
+                               f'{budget["start"]}:{budget["limit"]}')
 
     def add_traffic(self, now, app, data):
         self.db.execute("""
@@ -114,6 +139,17 @@ class History:
             result = self.db.execute("SELECT * FROM alerts WHERE id > ? ORDER BY id LIMIT 100",
                                      (after,))
         return [dict(row) for row in result]
+
+    def activity(self, kind="", search="", before=None, limit=100):
+        rows = self.db.execute("""
+            SELECT * FROM alerts
+            WHERE (? = '' OR kind = ?)
+              AND instr(casefold(title || ' ' || body || ' ' || kind), casefold(?)) > 0
+              AND (? IS NULL OR id < ?)
+            ORDER BY id DESC LIMIT ?
+        """, (kind, kind, search, before, before, limit + 1)).fetchall()
+        return {"alerts": [dict(row) for row in rows[:limit]],
+                "next": rows[limit - 1]["id"] if len(rows) > limit else None}
 
     def budget(self, now):
         limit, reset = self.db.execute("SELECT bytes, reset FROM settings").fetchone()
@@ -178,22 +214,38 @@ class History:
             WHERE time BETWEEN ? AND ? AND app = ?
             GROUP BY bucket ORDER BY bucket
         """, (start, width, seconds, start, end, app))
-        return [[start + bucket * width, rx, tx, samples] for bucket, rx, tx, samples in rows]
+        buckets = {bucket: [rx, tx, samples] for bucket, rx, tx, samples in rows}
+        if live:
+            duration_column = "links" if app == TOTAL else "apps"
+            ticks = self.db.execute(f"""
+                SELECT (time - ?) / ?, SUM({duration_column})
+                FROM sample_coverage WHERE time BETWEEN ? AND ?
+                GROUP BY 1 HAVING SUM({duration_column}) > 0
+            """, (start, width, start, end))
+            for bucket, seconds in ticks:
+                buckets.setdefault(bucket, [0, 0, 0])[2] = seconds
+        return [[start + bucket * width, *buckets[bucket]] for bucket in sorted(buckets)]
 
-    def destinations(self, start, end, app=TOTAL, live=False):
-        start -= start % 60
-        minimum_seen = end - 30 if live else start
-        return self.db.execute("""
+    def destinations(self, start, end, app=TOTAL, live=False, recent=False):
+        table = "recent_destinations" if recent or live else "destinations"
+        if live:
+            start = max(start, end - 30)
+        elif not recent:
+            start -= start % 60
+        return self.db.execute(f"""
             SELECT address, port, protocol, SUM(rx), SUM(tx)
-            FROM destinations
-            WHERE time BETWEEN ? AND ? AND seen >= ? AND (? = '' OR app = ?)
+            FROM {table}
+            WHERE time BETWEEN ? AND ? AND (? = '' OR app = ?)
             GROUP BY address, port, protocol
-        """, (start, end, minimum_seen, app, app))
+        """, (start, end, app, app))
 
-    def destination_totals(self, start, end, app=TOTAL):
-        return self.db.execute("""
+    def destination_totals(self, start, end, app=TOTAL, recent=False):
+        table = "recent_destinations" if recent else "destinations"
+        if not recent:
+            start -= start % 60
+        return self.db.execute(f"""
             SELECT address, SUM(rx), SUM(tx)
-            FROM destinations
+            FROM {table}
             WHERE time BETWEEN ? AND ? AND (? = '' OR app = ?)
             GROUP BY address
-        """, (start - start % 60, end, app, app))
+        """, (start, end, app, app))

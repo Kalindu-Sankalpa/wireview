@@ -14,17 +14,10 @@ import time
 from .linux import APP, Kernel, LinkCounters, PIN, UNKNOWN
 from .insights import Geography, Hardware, address_scope, local_neighbors, summarize_destinations
 from .protocol import MAX_REQUEST, SOCKET
-from .store import DAY, RETENTION, TOTAL, UNATTRIBUTED, History
+from .ranges import RANGES, history_horizon
+from .store import TOTAL, UNATTRIBUTED, History
 
 LOG = logging.getLogger(__name__)
-RANGES = {"5 min": (300, 2), "1 hour": (3600, 60), "24 hours": (DAY, 300),
-          "7 days": (7 * DAY, 3600), "30 days": (30 * DAY, 14400),
-          "90 days": (RETENTION, 43200)}
-
-
-def history_horizon(span):
-    """Maximum distance into history from the current time."""
-    return min(RETENTION - span, DAY) if span <= 3600 else RETENTION - span
 
 
 class Monitor:
@@ -49,6 +42,9 @@ class Monitor:
         self.details_cache = None
         self.scopes_cache = None
         self.navigator_cache = None
+        self.instant = None
+        self.next_hardware = 0
+        self.neighbor_cache = None
         self.restore()
 
     def rule_paths(self, rules):
@@ -73,7 +69,7 @@ class Monitor:
             self.filter_warning = "Could not confirm all blocking rules."
             LOG.error("Cannot restore blocking rules: %s", error)
 
-    def sample(self, now):
+    def sample(self, now, elapsed=None):
         if now >= self.next_purge:
             self.db.purge(now)
             self.next_purge = now + 3600
@@ -85,7 +81,9 @@ class Monitor:
         traffic = defaultdict(lambda: (0, 0))
         applications = {}
         destinations = []
-        self.resources = self.hardware.sample()
+        if now >= self.next_hardware:
+            self.resources = self.hardware.sample()
+            self.next_hardware = now + 3
         if self.collector is not None:
             if now >= self.next_seed:
                 self.collector.seed()
@@ -99,11 +97,12 @@ class Monitor:
                     self.collector.seed()
                     self.restore()
                 for key, (received, sent) in delta.items():
+                    if not received and not sent:
+                        continue
                     _, _, uid = APP.unpack(key)
                     if uid not in (self.uid, 0):
                         continue
-                    if (uid == self.uid and (identity := self.collector.identities.get(key))
-                            and (received or sent)):
+                    if uid == self.uid and (identity := self.collector.identities.get(key)):
                         path = identity[1]
                         applications[path] = (Path(path).name, path)
                         app = path
@@ -133,7 +132,18 @@ class Monitor:
                     self.peer_warning = "Destination measurements are incomplete."
         self.db.ingest(now, (rx, tx), traffic, applications,
                        link_ok=self.usage_valid, attributed=self.capture_ok,
-                       destinations=destinations)
+                       destinations=destinations, elapsed=elapsed)
+        self.instant = (now, elapsed, (rx, tx) if self.usage_valid else None,
+                        dict(traffic) if self.capture_ok else None)
+
+    def rate(self, now, app):
+        if self.instant is None:
+            return None
+        sampled, elapsed, total, apps = self.instant
+        if not elapsed or not 0.2 <= elapsed <= 8 or not 0 <= now - sampled <= 4:
+            return None
+        data = total if app == TOTAL else (None if apps is None else apps.get(app, (0, 0)))
+        return [amount / elapsed for amount in data] if data is not None else None
 
     def set_block(self, app, blocked):
         path = self.db.app_path(app)
@@ -146,7 +156,9 @@ class Monitor:
         if blocked and not self.collector.desired_keys(self.uid, {path}):
             raise OSError("The executable could not be identified. Open the application and try again.")
         try:
-            self.collector.apply_rules(self.uid, self.rule_paths(new))
+            applied = self.collector.apply_rules(self.uid, self.rule_paths(new))
+            if blocked and not self.collector.desired_keys(self.uid, {path}) & applied:
+                raise OSError("The application changed before the block could be confirmed. Try again.")
             event = (int(time.time()), Path(path).name) if old != new else None
             self.db.set_rule(app, blocked, event)
         except Exception:
@@ -163,8 +175,16 @@ class Monitor:
                 offset = request.get("offset", 0)
                 if type(offset) is not int or offset < 0:
                     raise ValueError("Invalid history position.")
-                end = now - min(offset, RETENTION - span)
-                live = span <= 300 and offset == 0
+                absolute = request.get("at")
+                if absolute is not None and (type(absolute) is not int or absolute < 0):
+                    raise ValueError("Invalid history date.")
+                offset = min(offset if absolute is None else max(0, now - absolute),
+                             history_horizon(span))
+                historical = offset > 0
+                end = now - offset
+                if historical:
+                    end = end - end % 60 - 1
+                live = span <= 300 and not historical
                 start = end - span
                 if not live:
                     bucket = max(60, bucket)
@@ -172,10 +192,25 @@ class Monitor:
                 app = request.get("app", TOTAL)
                 if not isinstance(app, str):
                     raise ValueError("Invalid application.")
+                system = request.get("system")
+                activity = None
+                if system == "Activity":
+                    kind = request.get("activity_kind", "")
+                    search = request.get("activity_search", "")
+                    before = request.get("activity_before")
+                    if kind not in ("", "app", "limit", "firewall") or not isinstance(search, str):
+                        raise ValueError("Invalid activity filter.")
+                    if before is not None and (type(before) is not int or before < 1):
+                        raise ValueError("Invalid activity page.")
+                    activity = self.db.activity(kind, search[:256], before)
                 response = {"now": end, "start": start, "bucket": bucket,
                         "graph": self.db.graph(start, end, bucket, app, recent=live),
                         "apps": self.db.usage(start, end, live=live),
-                        "alerts": self.db.alerts(), "budget": self.db.budget(now),
+                        "alerts": activity["alerts"] if activity else self.db.alerts(),
+                        "activity_next": activity["next"] if activity else None,
+                        "budget": self.db.budget(now),
+                        "rate": None if historical else self.rate(now, app),
+                        "historical": historical,
                         "status": {"capture": self.capture_ok,
                                    "warning": self.capture_warning,
                                    "filter": self.filter_ok,
@@ -185,20 +220,21 @@ class Monitor:
                         "saved": sorted(self.db.rules()),
                         "active": sorted(self.applied) if self.filter_ok else []}
                 if request.get("details") is True:
-                    live_destinations = request.get("live") is True and not offset
-                    key = (span, offset, app, live_destinations)
+                    live_destinations = request.get("live") is True and not historical
+                    key = (span, end if historical else 0, app, live_destinations)
                     cache = self.details_cache
                     if cache is None or cache[0] != key or not 0 <= now - cache[1] < 5:
                         detail = summarize_destinations(
-                            self.db.destinations(start, end, app, live_destinations), self.geography)
+                            self.db.destinations(start, end, app, live_destinations, recent=live),
+                            self.geography)
                         self.details_cache = (key, now, detail)
                     response["details"] = self.details_cache[2]
                 if request.get("summary") is True:
-                    key = (span, offset, app)
+                    key = (span, end if historical else 0, app)
                     cache = self.scopes_cache
                     if cache is None or cache[0] != key or not 0 <= now - cache[1] < 5:
                         groups = {}
-                        for address, rx, tx in self.db.destination_totals(start, end, app):
+                        for address, rx, tx in self.db.destination_totals(start, end, app, recent=live):
                             totals = groups.setdefault(address_scope(address), [0, 0])
                             totals[0] += rx
                             totals[1] += tx
@@ -216,9 +252,12 @@ class Monitor:
                             "graph": self.db.graph(begin, now, step, app, recent=False),
                         })
                     response["navigator"] = self.navigator_cache[2]
-                if request.get("system") == "Devices":
-                    response["neighbors"] = local_neighbors()
-                if request.get("system") == "Resources":
+                if system == "Devices":
+                    cached = self.neighbor_cache
+                    if cached is None or not 0 <= now - cached[0] < 5:
+                        self.neighbor_cache = now, local_neighbors()
+                    response["neighbors"] = self.neighbor_cache[1]
+                if system == "Resources":
                     response["resources"] = self.resources
                 return response
             case "alerts":
@@ -316,10 +355,13 @@ def main():
             server.monitor = monitor
             configure_control_socket(path, args.uid)
             deadline = time.monotonic()
+            previous = None
             while not stopping:
-                if time.monotonic() >= deadline:
-                    monitor.sample(int(time.time()))
-                    deadline = time.monotonic() + 1
+                clock = time.monotonic()
+                if clock >= deadline:
+                    monitor.sample(int(time.time()), None if previous is None else clock - previous)
+                    previous = clock
+                    deadline = clock + 1
                 server.handle_request()
     finally:
         path.unlink(missing_ok=True)
