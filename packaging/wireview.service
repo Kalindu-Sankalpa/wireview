@@ -1,0 +1,27 @@
+[Unit]
+Description=Wireview local network monitor
+After=local-fs.target sys-fs-bpf.mount
+Wants=sys-fs-bpf.mount network-pre.target
+Before=network-pre.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/wireview.conf
+WorkingDirectory=/opt/wireview
+ExecStart=/usr/bin/python3 -m wireview.service --uid ${WIREVIEW_UID} $WIREVIEW_INTERFACE_ARGS
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=wireview
+RuntimeDirectoryMode=0755
+StateDirectory=wireview
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/sys/fs/bpf
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_SYS_RESOURCE
+
+[Install]
+WantedBy=multi-user.target

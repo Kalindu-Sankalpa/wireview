@@ -1,0 +1,78 @@
+#!/bin/sh
+set -eu
+umask 022
+cd "$(dirname "$0")/.."
+
+uid="${1:-$(id -u)}"
+case "$uid" in
+    ''|*[!0-9]*|0) echo "Supply the non-root desktop UID." >&2; exit 2 ;;
+esac
+arch=$(dpkg --print-architecture)
+version=0.6.2
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT HUP INT TERM
+chmod 0755 "$stage"
+
+install -d "$stage/DEBIAN" "$stage/opt/wireview/wireview" "$stage/opt/wireview/build" \
+    "$stage/usr/bin" "$stage/usr/lib/systemd/system" "$stage/usr/share/applications" \
+    "$stage/usr/share/icons/hicolor/scalable/apps" "$stage/etc/xdg/autostart" \
+    "$stage/usr/share/doc/wireview"
+install -m 0644 wireview/*.py "$stage/opt/wireview/wireview/"
+install -m 0644 wireview/world.geojson "$stage/opt/wireview/wireview/"
+install -m 0644 wireview/country-points.json wireview/dbip-country-lite.mmdb "$stage/opt/wireview/wireview/"
+install -m 0644 packaging/data-attribution.md "$stage/usr/share/doc/wireview/"
+install -m 0644 wireview/io.wireview.Desktop.svg "$stage/opt/wireview/wireview/"
+install -m 0644 wireview/io.wireview.Desktop.svg "$stage/usr/share/icons/hicolor/scalable/apps/"
+install -m 0644 build/traffic.bpf.o "$stage/opt/wireview/build/"
+install -m 0644 packaging/wireview.service "$stage/usr/lib/systemd/system/"
+install -m 0644 packaging/wireview.desktop "$stage/usr/share/applications/io.wireview.Desktop.desktop"
+install -m 0644 packaging/wireview-notifications.desktop "$stage/etc/xdg/autostart/"
+printf 'WIREVIEW_UID=%s\nWIREVIEW_INTERFACE_ARGS=\n' "$uid" > "$stage/etc/wireview.conf"
+printf '/etc/wireview.conf\n' > "$stage/DEBIAN/conffiles"
+cat > "$stage/usr/bin/wireview" <<'LAUNCH'
+#!/bin/sh
+export PYTHONPATH=/opt/wireview
+exec /usr/bin/python3 -m wireview.ui "$@"
+LAUNCH
+cat > "$stage/usr/bin/wireview-notifications" <<'LAUNCH'
+#!/bin/sh
+export PYTHONPATH=/opt/wireview
+exec /usr/bin/python3 -m wireview.notifications "$@"
+LAUNCH
+cat > "$stage/DEBIAN/control" <<CONTROL
+Package: wireview
+Version: $version
+Architecture: $arch
+Maintainer: Wireview Local Build <wireview@localhost>
+Depends: python3, python3-gi, python3-gi-cairo, gir1.2-gtk-4.0, libbpf1, libnotify-bin, iproute2, python3-maxminddb
+Section: net
+Priority: optional
+Description: Local network usage monitor and application firewall for Ubuntu
+ Live graphs, per-application usage, alert history, and local blocking rules.
+CONTROL
+cat > "$stage/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    systemctl daemon-reload
+    systemctl enable --now wireview.service
+fi
+POSTINST
+cat > "$stage/DEBIAN/prerm" <<'PRERM'
+#!/bin/sh
+set -eu
+case "$1" in
+    remove)
+        systemctl disable --now wireview.service
+        ;;
+    upgrade)
+        systemctl stop wireview.service
+        ;;
+    *) exit 0 ;;
+esac
+cd /opt/wireview
+/usr/bin/python3 -m wireview.service --detach
+PRERM
+chmod 0755 "$stage/usr/bin/wireview" "$stage/usr/bin/wireview-notifications" \
+    "$stage/DEBIAN/postinst" "$stage/DEBIAN/prerm"
+dpkg-deb --root-owner-group --build "$stage" "build/wireview_${version}_$arch.deb"
