@@ -203,8 +203,13 @@ class Monitor:
                     if before is not None and (type(before) is not int or before < 1):
                         raise ValueError("Invalid activity page.")
                     activity = self.db.activity(kind, search[:256], before)
+                lead = 5 if live else 0
+                graph = self.db.graph(start - lead, end, bucket, app, recent=live)
+                before_range = [point for point in graph if point[0] < start] if lead else []
                 response = {"now": end, "start": start, "bucket": bucket,
-                        "graph": self.db.graph(start, end, bucket, app, recent=live),
+                        "graph": [point for point in graph if point[0] >= start] if lead else graph,
+                        "graph_lead": before_range,
+                        "graph_gaps": self.db.graph_gaps(start - lead, end, app) if live else [],
                         "apps": self.db.usage(start, end, live=live),
                         "alerts": activity["alerts"] if activity else self.db.alerts(),
                         "activity_next": activity["next"] if activity else None,
@@ -361,7 +366,9 @@ def main():
                 if clock >= deadline:
                     monitor.sample(int(time.time()), None if previous is None else clock - previous)
                     previous = clock
-                    deadline = clock + 1
+                    # Stay on the original cadence after a slow sample or request.
+                    deadline = clock + (1 - (clock - deadline) % 1)
+                server.timeout = max(0., min(.25, deadline - time.monotonic()))
                 server.handle_request()
     finally:
         path.unlink(missing_ok=True)

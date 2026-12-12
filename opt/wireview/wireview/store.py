@@ -227,6 +227,13 @@ class History:
                 buckets.setdefault(bucket, [0, 0, 0])[2] = seconds
         return [[origin + bucket * width, *buckets[bucket]] for bucket in sorted(buckets)]
 
+    def graph_gaps(self, start, end, app=TOTAL):
+        column = "links" if app == TOTAL else "apps"
+        return [row[0] for row in self.db.execute(f"""
+            SELECT time FROM sample_coverage
+            WHERE time BETWEEN ? AND ? AND {column} = 0
+        """, (start, end))]
+
     def destinations(self, start, end, app=TOTAL, live=False, recent=False):
         table = "recent_destinations" if recent or live else "destinations"
         if live:

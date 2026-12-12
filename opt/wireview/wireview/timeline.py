@@ -11,6 +11,34 @@ class LiveClock:
     def end_at(self, monotonic):
         return self.wall + max(0, monotonic - self.monotonic)
 
+LIVE_BUFFER = 2.5
+MAX_EDGE_HOLD = 3.
+FADE_SECONDS = .24
+
+
+def fade_progress(started, now):
+    fraction = min(1., max(0., (now - started) / FADE_SECONDS))
+    return fraction * fraction * (3. - 2. * fraction)
+
+
+@dataclass
+class Playhead:
+    """Tracks buffered time and slows at the last measured point."""
+    edge: float | None = None
+    updated: float | None = None
+
+    def advance(self, wall, newest, monotonic):
+        buffered = wall - LIVE_BUFFER
+        # Absorb delivery jitter but allow a sustained outage to become visible.
+        target = max(buffered - MAX_EDGE_HOLD, min(buffered, newest))
+        if self.edge is None or self.updated is None or target < self.edge:
+            self.edge = target
+        else:
+            elapsed = max(0, monotonic - self.updated)
+            self.edge = min(target, self.edge + elapsed * 1.24)
+        self.updated = monotonic
+        return self.edge
+
 
 def monotone_beziers(points):
     """Return cubic controls that stay within the adjacent measured values."""
@@ -37,14 +65,21 @@ def monotone_beziers(points):
     return curves
 
 
-def traffic_curves(points, bucket, direction):
+def traffic_curves(points, bucket, direction, gaps=()):
+    gaps = frozenset(gaps)
     segments = []
     current = []
     for row in points:
         stamp, duration = row[0], row[3]
-        if current and stamp - current[-1][0] > bucket:
-            segments.append(current)
-            current = []
+        if current:
+            distance = stamp - current[-1][0]
+            # Flooring two samples about one second apart can leave an unused
+            # timestamp. An explicitly unavailable sample remains a break.
+            jitter = (bucket == 1 and distance == 2 and .95 <= duration <= 1.5
+                      and stamp - 1 not in gaps)
+            if distance > bucket and not jitter:
+                segments.append(current)
+                current = []
         current.append((stamp, row[direction] / max(.05, duration)))
     if current:
         segments.append(current)

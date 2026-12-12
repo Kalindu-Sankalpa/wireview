@@ -29,7 +29,8 @@ class Demo:
         start = now - span
         graph = []
         names = ["Firefox", "Steam", "Ubuntu Software", "Discord", "System services"]
-        for stamp in range(((start + bucket - 1) // bucket) * bucket, now + 1, bucket):
+        lead = 5 if span <= 300 and not offset else 0
+        for stamp in range(((start - lead + bucket - 1) // bucket) * bucket, now + 1, bucket):
             phase = (stamp % 3600) / 2
             shape = .14 + (1 + math.sin(phase * .19)) * .23 + (1 + math.sin(phase * .36)) * .07
             burst = math.exp(-((phase % 101 - 58) / 15) ** 2) * .50
@@ -81,7 +82,9 @@ class Demo:
         query = data.get("activity_search", "")
         alerts = [event for event in alerts if (not kind or event["kind"] == kind)
                   and query in (event["title"] + " " + event["body"] + " " + event["kind"]).casefold()]
-        return {"now": now, "start": start, "bucket": bucket, "graph": graph,
+        return {"now": now, "start": start, "bucket": bucket,
+                "graph": [point for point in graph if point[0] >= start],
+                "graph_lead": [point for point in graph if point[0] < start],
                 "apps": apps, "alerts": alerts, "activity_next": None,
                 "historical": bool(offset),
                 "rate": None if offset else [graph[-1][1] / bucket, graph[-1][2] / bucket],

@@ -23,7 +23,7 @@ from .app_list import AppTable
 from .formatting import size
 from .map_geometry import route_segments, system_origin
 from .styles import CSS, LIGHT_CSS
-from .timeline import LiveClock, time_ticks, traffic_curves
+from .timeline import LIVE_BUFFER, MAX_EDGE_HOLD, LiveClock, Playhead, fade_progress, time_ticks, traffic_curves
 
 SECTIONS = (
     ("Overview", "Traffic", "utilities-system-monitor-symbolic"),
@@ -124,7 +124,12 @@ class Dashboard(Gtk.Application):
         self.row_signature = None
         self.last_poll = 0.
         self.live_clock = None
+        self.live_playhead = Playhead()
         self.chart_tick = None
+        self.last_chart_frame = None
+        self.last_chart_key = None
+        self.chart_fade = None
+        self.axis_fade = None
         self.curve_source = None
         self.curve_key = None
         self.curve_points = []
@@ -190,7 +195,8 @@ class Dashboard(Gtk.Application):
         self.status.set_hexpand(True)
         status_line.append(self.status)
         self.content.append(status_line)
-        self.stack = Gtk.Stack(vexpand=True)
+        self.stack = Gtk.Stack(vexpand=True, transition_type=Gtk.StackTransitionType.CROSSFADE,
+                               transition_duration=220)
         self.content.append(self.stack)
         self.nav_buttons = {}
         previous = None
@@ -233,12 +239,14 @@ class Dashboard(Gtk.Application):
         for name, toggle in self.mode_buttons.items():
             toggle.connect("toggled", self.select_mode, name)
         bar.set_center_widget(modes)
-        dropdown = Gtk.DropDown.new_from_strings(list(RANGES))
-        dropdown.set_selected(list(RANGES).index(self.interval))
-        dropdown.connect("notify::selected", self.select_range)
-        bar.set_end_widget(dropdown)
+        self.range_select = Gtk.DropDown.new_from_strings(list(RANGES))
+        self.range_select.set_selected(list(RANGES).index(self.interval))
+        self.range_select.connect("notify::selected", self.select_range)
+        bar.set_end_widget(self.range_select)
         chart_card.append(bar)
         self.chart_caption = label("Computer-wide link totals", "muted")
+        self.chart_caption.set_tooltip_text("The five-minute view buffers incoming samples briefly "
+                                             "to keep the line aligned with the live edge.")
         chart_card.append(self.chart_caption)
         self.chart = Gtk.DrawingArea(content_height=238, hexpand=True, vexpand=True)
         self.chart.set_draw_func(self.draw)
@@ -248,7 +256,8 @@ class Dashboard(Gtk.Application):
         pointer.connect("motion", self.chart_motion)
         self.chart.add_controller(pointer)
         chart_card.set_vexpand(True)
-        self.views = Gtk.Stack(vexpand=True)
+        self.views = Gtk.Stack(vexpand=True, transition_type=Gtk.StackTransitionType.CROSSFADE,
+                               transition_duration=190)
         self.views.add_named(self.chart, "Timeline")
         self.setup_breakdown()
         self.setup_map()
@@ -750,6 +759,7 @@ class Dashboard(Gtk.Application):
             wall, monotonic = time.time(), time.monotonic()
             if self.live_clock is None or abs(self.live_clock.end_at(monotonic) - wall) > 5:
                 self.live_clock = LiveClock(wall, monotonic)
+                self.live_playhead = Playhead()
         except (OSError, ValueError) as error:
             self.error = f"Service unavailable · {error}"
             self.data = None
@@ -1076,7 +1086,7 @@ class Dashboard(Gtk.Application):
         data = self.view_snapshot()
         points = data.get("graph", [])
         width = area.get_width() - 86
-        if not points or width <= 0 or not 72 <= x <= 72 + width:
+        if not points or self.chart_fade or width <= 0 or not 72 <= x <= 72 + width:
             area.set_tooltip_text(None)
             return
         start, end = self.plot_window(data)
@@ -1089,19 +1099,34 @@ class Dashboard(Gtk.Application):
         seconds = max(.05, count)
         area.set_tooltip_text(f"{timestamp} · ↓ {size(rx / seconds)}/s · ↑ {size(tx / seconds)}/s")
 
+    @staticmethod
+    def motion_enabled():
+        return Gtk.Settings.get_default().get_property("gtk-enable-animations")
+
     def animate_chart(self, data):
-        return (self.live_clock is not None and self.history_at is None and not data.get("historical")
-                and Gtk.Settings.get_default().get_property("gtk-enable-animations"))
+        return bool(data.get("graph") and self.live_clock is not None and self.history_at is None
+                    and not data.get("historical") and self.motion_enabled())
 
     def plot_window(self, data):
+        fine = (self.interval == "5 min" and data["bucket"] <= 2
+                and not data.get("historical") and self.history_at is None and data["graph"])
+        span = RANGES[self.interval][0]
         if self.animate_chart(data):
-            end = self.live_clock.end_at(time.monotonic())
-            return end - RANGES[self.interval][0], end
+            monotonic = time.monotonic()
+            end = self.live_clock.end_at(monotonic)
+            if fine:
+                end = self.live_playhead.advance(end, data["graph"][-1][0], monotonic)
+            return end - span, end
+        if fine:
+            buffered = data["now"] - LIVE_BUFFER
+            end = max(buffered - MAX_EDGE_HOLD, min(buffered, data["graph"][-1][0]))
+            return end - span, end
         return data["start"], data["now"]
 
     def sync_graph_motion(self):
         data = self.view_snapshot()
-        moving = bool(data.get("graph") and self.chart.get_mapped() and self.animate_chart(data))
+        moving = self.chart.get_mapped() and self.motion_enabled() and (
+            self.animate_chart(data) or self.chart_fade is not None)
         if moving and self.chart_tick is None:
             self.chart_tick = self.chart.add_tick_callback(self.tick_graph)
         elif not moving and self.chart_tick is not None:
@@ -1109,7 +1134,7 @@ class Dashboard(Gtk.Application):
             self.chart_tick = None
 
     def tick_graph(self, widget, _clock):
-        if self.animate_chart(self.view_snapshot()):
+        if self.motion_enabled() and (self.animate_chart(self.view_snapshot()) or self.chart_fade):
             widget.queue_draw()
             return True
         self.chart_tick = None
@@ -1120,14 +1145,16 @@ class Dashboard(Gtk.Application):
         key = (self.interval, self.app_filter, self.history_at)
         if self.curve_source is points and self.curve_key == key:
             return
-        guard = []
-        if self.curve_key == key and self.history_at is None:
+        guard = data.get("graph_lead", [])
+        if not guard and self.curve_key == key and self.history_at is None:
             oldest = data["start"]
-            guard = [p for p in self.curve_points if oldest - data["bucket"] * 2 <= p[0] < oldest
+            # Include enough past samples to cover the buffered left edge too.
+            guard = [p for p in self.curve_points if oldest - LIVE_BUFFER - data["bucket"] * 2 <= p[0] < oldest
                      and p[0] < points[0][0]]
         self.curve_key, self.curve_source = key, points
         self.curve_points = guard + points
-        self.curves = {direction: traffic_curves(self.curve_points, data["bucket"], direction)
+        self.curves = {direction: traffic_curves(self.curve_points, data["bucket"], direction,
+                                                 data.get("graph_gaps", ()))
                        for direction in (1, 2)}
         self.curve_maximum = max(1, max(max(rx, tx) / max(.05, samples)
                                       for _, rx, tx, samples in self.curve_points)) * 1.05
@@ -1176,20 +1203,71 @@ class Dashboard(Gtk.Application):
         cr.stroke()
 
     def draw(self, area, cr, width, height):
+        data = self.view_snapshot()
+        waiting = not data and self.data is not None and self.motion_enabled()
+        key = self.interval, self.app_filter
+        now = time.monotonic()
+        if self.data is None:
+            self.last_chart_frame = self.last_chart_key = self.chart_fade = self.axis_fade = None
+        # Keep the last plot visible until the selected range is ready.
+        frame = self.last_chart_frame if waiting else None
+        if data.get("graph"):
+            self.prepare_curves(data)
+            start, end = self.plot_window(data)
+            frame = start, end, self.chart_scale(key, now, data), self.curves
+        if (data and self.motion_enabled() and self.last_chart_frame is not None
+                and self.last_chart_key != key):
+            previous = self.last_chart_frame
+            if self.chart_fade and fade_progress(self.chart_fade[1], now) < .5:
+                previous = self.chart_fade[0]
+            self.chart_fade = previous, now
+            self.sync_graph_motion()
+        if not waiting:
+            self.last_chart_key, self.last_chart_frame = key, frame
+        if self.chart_fade and self.motion_enabled():
+            previous, started = self.chart_fade
+            progress = fade_progress(started, now)
+            if progress < 1.:
+                for layer, alpha in ((previous, 1 - progress), (frame, progress)):
+                    if alpha > 0:
+                        cr.push_group()
+                        self.draw_chart_frame(cr, width, height, layer)
+                        cr.pop_group_to_source()
+                        cr.paint_with_alpha(alpha)
+                return
+        self.chart_fade = None
+        self.draw_chart_frame(cr, width, height, frame)
+
+    def chart_scale(self, key, now, data):
+        maximum = self.curve_maximum
+        if self.last_chart_frame is None or self.last_chart_key != key or not self.animate_chart(data):
+            self.axis_fade = None
+            return maximum
+        previous = self.last_chart_frame[2]
+        if self.axis_fade is None and abs(maximum - previous) > previous * .04:
+            self.axis_fade = previous, maximum, now
+        elif self.axis_fade is not None and maximum != self.axis_fade[1]:
+            self.axis_fade = previous, maximum, now
+        if self.axis_fade is not None:
+            start, end, began = self.axis_fade
+            progress = fade_progress(began, now)
+            if progress != 1.:
+                return start + (end - start) * progress
+            self.axis_fade = None
+            return maximum
+        return max(maximum, previous)
+
+    def draw_chart_frame(self, cr, width, height, frame):
         left, right, top, bottom = 72, width - 14, 18, height - 30
         if right <= left or bottom <= top:
             return
-        data = self.view_snapshot()
-        points = data.get("graph", [])
         cr.set_font_size(11)
-        if not points:
+        if frame is None:
             cr.set_source_rgb(.62, .68, .74)
             cr.move_to(left, height / 2)
             cr.show_text("No measurements in this range")
             return
-        self.prepare_curves(data)
-        maximum = self.curve_maximum
-        start, end = self.plot_window(data)
+        start, end, maximum, series = frame
         span = max(1, end - start)
         ink = (.29, .36, .46) if self.light else (.62, .68, .74)
         grid = (.81, .85, .92) if self.light else (.20, .25, .31)
@@ -1259,7 +1337,7 @@ class Dashboard(Gtk.Application):
         colors = ((2, (.37, .25, .72)), (1, (.05, .52, .45))) if self.light else (
             (2, (.64, .54, .99)), (1, (.32, .91, .72)))
         for index, color in colors:
-            for origin, curves in self.curves[index]:
+            for origin, curves in series[index]:
                 paint(origin, curves, color)
         cr.restore()
 

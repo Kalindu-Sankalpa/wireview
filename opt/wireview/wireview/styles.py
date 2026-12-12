@@ -41,6 +41,7 @@ list { background: transparent; }
 .chip { font-size: 12px; color: #aebad0; }
 .accent { color: #b2a4ff; }
 button { border-radius: 8px; min-height: 28px; }
+button, row { transition: background-color 160ms ease-out, border-color 160ms ease-out; }
 .traffic-footer scale slider { background: #a9bfd8; border-color: #69849f; }
 .traffic-footer scale trough { background: #30415a; }
 button.nav, button.mode { background: transparent; color: #b6c4d3; border: 0; box-shadow: none;
