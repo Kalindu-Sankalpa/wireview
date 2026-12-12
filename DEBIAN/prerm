@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    remove)
+        systemctl disable --now wireview.service
+        ;;
+    upgrade)
+        systemctl stop wireview.service
+        ;;
+    *) exit 0 ;;
+esac
+cd /opt/wireview
+/usr/bin/python3 -m wireview.service --detach

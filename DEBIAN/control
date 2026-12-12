@@ -1,0 +1,9 @@
+Package: wireview
+Version: 0.1.0
+Architecture: amd64
+Maintainer: Wireview Local Build <wireview@localhost>
+Depends: python3, python3-gi, python3-gi-cairo, gir1.2-gtk-4.0, libbpf1, libnotify-bin
+Section: net
+Priority: optional
+Description: Local network usage monitor and application firewall for Ubuntu
+ Live graphs, per-application usage, alert history, and local blocking rules.

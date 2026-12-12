@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Wireview
+Comment=View network usage and control application access
+Exec=/usr/bin/wireview
+Icon=network-wired
+Terminal=false
+Categories=Network;Monitor;

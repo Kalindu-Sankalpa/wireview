@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Wireview notifications
+Exec=/usr/bin/wireview-notifications
+NoDisplay=true
+Terminal=false

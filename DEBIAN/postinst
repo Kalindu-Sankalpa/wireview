@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    systemctl daemon-reload
+    systemctl enable --now wireview.service
+fi

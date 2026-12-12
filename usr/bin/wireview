@@ -1,0 +1,3 @@
+#!/bin/sh
+export PYTHONPATH=/opt/wireview
+exec /usr/bin/python3 -m wireview.ui "$@"
